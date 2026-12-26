@@ -1,0 +1,254 @@
+namespace micro_proxy;
+
+test "parse_args_defaults" {
+    let args: Vec<str> = []
+    let .Ok(cfg) = try parse_args(args) else {
+        assert(false)
+        return
+    }
+    assert(cfg.bind_host == "127.0.0.1")
+    assert(cfg.remote_host == "198.51.100.10")
+    assert(cfg.forwards.len() == 4)
+    assert(cfg.connect_timeout_ms == 10000)
+    assert(cfg.forwards.get_view(0) is .Some(f0) && f0.listen_port == 18225 && f0.remote_port == 18225)
+    assert(cfg.forwards.get_view(3) is .Some(f3) && f3.listen_port == 18228 && f3.remote_port == 18228)
+}
+
+test "parse_args_overrides" {
+    let args: Vec<str> = [
+        "--bind", "127.0.0.1",
+        "--remote", "127.0.0.1",
+        "--ports", "18225,18226",
+        "--port-offset", "10000",
+        "--remote-port-offset", "11000",
+        "--connect-timeout-ms", "2500",
+        "--quiet",
+    ]
+    let .Ok(cfg) = try parse_args(args) else {
+        assert(false)
+        return
+    }
+    assert(cfg.remote_host == "127.0.0.1")
+    assert(cfg.forwards.len() == 2)
+    assert(cfg.connect_timeout_ms == 2500)
+    assert(cfg.quiet)
+    assert(cfg.forwards.get_view(0) is .Some(f0) && f0.listen_port == 28225 && f0.remote_port == 29225)
+    assert(cfg.forwards.get_view(1) is .Some(f1) && f1.listen_port == 28226 && f1.remote_port == 29226)
+}
+
+test "parse_args_rejects_bad_flag" {
+    let args: Vec<str> = ["--bogus"]
+    let res = try parse_args(args)
+    assert(res.is_err())
+}
+
+priv fn recv_all_exact(fd: std.os.Fd, want: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(want)
+    while out.len() < want {
+        let n = std.sys.Net.recv_upto(fd, mut out, want - out.len())?
+        if n == 0 {
+            break
+        }
+    }
+    out
+}
+
+priv fn run_proxy_client_checks(proxy_port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    try {
+        let paddr = std.sys.SocketAddr.parse_ip("127.0.0.1", proxy_port)?
+
+        // Test 1: small ping-pong + half-close
+        let c1 = std.sys.Net.connect(paddr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let r1 = try {
+            let msg1 = "hello micro proxy!"
+            std.sys.Net.send(c1, std.bytes.of_str(msg1))?
+            match (try std.sys.Net.shutdown_write(c1)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+            recv_all_exact(c1, msg1.len())?
+        }
+        std.sys.Net.close_quiet(move c1)
+        let got1 = r1?
+        let got1_str = got1.into_str()?
+        if got1_str != "hello micro proxy!" {
+            dbg("test1 mismatch")
+            return false
+        }
+
+        // Test 2: 200 KiB full-duplex streaming payload (> 3x 64 KiB buffer)
+        let c2 = std.sys.Net.connect(paddr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let big = std.bytes.Bytes.with_capacity(204800)
+        for i in 0..204800 {
+            big.push_byte(((i * 31 + 7) % 251).to_u8())
+        }
+        let send_ok = false
+        let got2 = std.bytes.Bytes.new()
+        let recv_ok = false
+        scope {
+            let sender = fork {
+                let ok = match (try std.sys.Net.send(c2, big.view_of())) {
+                    .Ok(()) => true
+                    .Err(_) => false
+                }
+                match (try std.sys.Net.shutdown_write(c2)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+                ok
+            }
+            match (try recv_all_exact(c2, big.len())) {
+                .Ok(b) => {
+                    got2 = move b
+                    recv_ok = true
+                }
+                .Err(_) => {}
+            }
+            send_ok = std.tasks.Task.join_ok(move sender)
+        }
+        std.sys.Net.close_quiet(move c2)
+        if !send_ok || !recv_ok {
+            dbg("test2 io fail")
+            return false
+        }
+        if got2.len() != big.len() {
+            dbg("test2 len mismatch")
+            return false
+        }
+        if got2.byte(0) != big.byte(0) || got2.byte(65535) != big.byte(65535) || got2.byte(204799) != big.byte(204799) {
+            dbg("test2 content mismatch")
+            return false
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            dbg("client io error")
+            false
+        }
+        std.Malformed { .. } => {
+            dbg("client malformed")
+            false
+        }
+    }
+}
+
+priv fn run_echo_and_large_payload() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }
+    let echo_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?
+    let echo_listener = std.sys.Net.listen(echo_addr, opts)?
+    match (try std.sys.Net.set_nonblocking(echo_listener, true)) {
+        .Ok(()) => {}
+        .Err(e) => {
+            std.sys.Net.close_quiet(move echo_listener)
+            fail e
+        }
+    }
+    let echo_port = match (try std.sys.Net.local_port(echo_listener)) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move echo_listener)
+            fail e
+        }
+    }
+
+    let probe_listener = match (try std.sys.Net.listen(echo_addr, opts)) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            std.sys.Net.close_quiet(move echo_listener)
+            fail e
+        }
+    }
+    let proxy_port = match (try std.sys.Net.local_port(probe_listener)) {
+        .Ok(p) => {
+            std.sys.Net.close_quiet(move probe_listener)
+            p
+        }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move probe_listener)
+            std.sys.Net.close_quiet(move echo_listener)
+            fail e
+        }
+    }
+
+    let stop = std.sync.Atomic.new(false)
+    let cfg = ProxyConfig {
+        bind_host: "127.0.0.1",
+        remote_host: "127.0.0.1",
+        forwards: [PortForward { listen_port: proxy_port, remote_port: echo_port }],
+        connect_timeout_ms: 2000,
+        quiet: true,
+    }
+
+    let passed = false
+    scope {
+        let echo_task = fork {
+            while !stop.load(.Acquire) {
+                let cfd = match (try std.sys.Net.accept(echo_listener)) {
+                    .Ok(f) => f
+                    .Err(_) => {
+                        match (try std.tasks.sleep(std.time.millis(5))) {
+        .Ok(()) => {}
+        .Err(_) => break
+    }
+                        continue
+                    }
+                }
+                let buf = std.bytes.Bytes.with_capacity(65536)
+                loop {
+                    buf.clear()
+                    let n = match (try std.sys.Net.recv_upto(cfd, mut buf, 65536)) {
+                        .Ok(k) => k
+                        .Err(_) => 0
+                    }
+                    if n == 0 {
+                        break
+                    }
+                    match (try std.sys.Net.send(cfd, buf.view_of())) {
+                        .Ok(()) => {}
+                        .Err(_) => break
+                    }
+                }
+                match (try std.sys.Net.shutdown_write(cfd)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+                std.sys.Net.close_quiet(move cfd)
+            }
+        }
+
+        let proxy_task = fork {
+            try {
+                run_proxy(cfg, false, stop)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                std.Malformed { .. } => false
+            }
+        }
+
+        match (try std.tasks.sleep(std.time.millis(50))) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+        passed = run_proxy_client_checks(proxy_port)
+
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move echo_task)
+        let proxy_ok = std.tasks.Task.join_ok(move proxy_task)
+        if !proxy_ok { passed = false }
+    }
+    std.sys.Net.close_quiet(move echo_listener)
+    passed
+}
+
+test "proxy_loopback_echo_and_large_payload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = try {
+            run_echo_and_large_payload()?
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert(ok)
+    }
+}

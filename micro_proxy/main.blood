@@ -1,0 +1,28 @@
+namespace micro_proxy;
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let cfg = match (try parse_args(raw_args)) {
+            .Ok(c) => c
+            .Err(CliError.BadArg { message }) => {
+                std.sys.Stdio.eprintln("[micro-proxy] error: $message")
+                return 2
+            }
+        }
+        let stop = std.sync.Atomic.new(false)
+        try {
+            run_proxy(cfg, true, stop)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("[micro-proxy] io error: $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("[micro-proxy] invalid IP address in config")
+                2
+            }
+        }
+    }
+}

@@ -1,0 +1,773 @@
+namespace micro_router;
+
+pub const DEFAULT_WORKERS: u64 = 96
+priv const MAX_WORKERS: u64 = 220
+priv const ACCEPT_QUEUE_CAP: u64 = 1024
+priv const TOKEN_SIGNAL: u64 = 1
+priv const TOKEN_LISTENER_BASE: u64 = 100
+
+@derive(std.Eq)
+pub struct RouteConfig {
+    pub port: u16,
+    pub name: str,
+    pub label: str,
+    pub backend_host: str,
+    pub backend_port: u16,
+    pub backend_service: str,
+    pub base_model: str,
+    pub lora_file: str,
+    pub lora_id: Option<u64>,
+    pub shared_4b: bool,
+}
+
+@derive(std.Eq)
+pub struct RouterConfig {
+    pub bind_hosts: Vec<str>,
+    pub routes: Vec<RouteConfig>,
+    pub workers: u64,
+    pub quiet: bool,
+}
+
+pub enum CliError {
+    BadArg { message: str },
+}
+
+pub struct EnvOverrides {
+    pub bind_hosts: Option<str>,
+    pub port_offset: Option<str>,
+    pub backend_4b: Option<str>,
+    pub backend_2b: Option<str>,
+    pub workers: Option<str>,
+}
+
+pub fn empty_env_overrides() -> EnvOverrides {
+    EnvOverrides {
+        bind_hosts: .None,
+        port_offset: .None,
+        backend_4b: .None,
+        backend_2b: .None,
+        workers: .None,
+    }
+}
+
+pub fn read_env_overrides() -> EnvOverrides needs { std.sys.Env } {
+    EnvOverrides {
+        bind_hosts: std.sys.Env.var("MROUTER_BIND_HOSTS"),
+        port_offset: std.sys.Env.var("MROUTER_PORT_OFFSET"),
+        backend_4b: std.sys.Env.var("MROUTER_BACKEND_4B"),
+        backend_2b: std.sys.Env.var("MROUTER_BACKEND_2B"),
+        workers: std.sys.Env.var("MROUTER_WORKERS"),
+    }
+}
+
+priv fn parse_host_port(spec: str) -> (str, u16) fails { CliError } {
+    let trimmed = spec.trim()
+    let colon = match (try trimmed.find(":")) {
+        .Ok(pos) => pos
+        .Err(_) => fail CliError.BadArg { message: "expected host:port, got: $trimmed" }
+    }
+    let host = trimmed[0..colon].trim()
+    let port_s = trimmed[colon + 1..trimmed.len()].trim()
+    if host.is_empty() {
+        fail CliError.BadArg { message: "empty host in: $trimmed" }
+    }
+    let p = try {
+        std.num.parse_u64(port_s)?
+    } catch {
+        std.Malformed { .. } => fail CliError.BadArg { message: "invalid port in: $trimmed" }
+        std.Overflow { .. } => fail CliError.BadArg { message: "port overflow in: $trimmed" }
+    }
+    if p == 0 || p > 65535 {
+        fail CliError.BadArg { message: "port out of range in: $trimmed" }
+    }
+    (host, p.to_u16())
+}
+
+priv fn parse_bind_hosts_csv(s: str) -> Vec<str> fails { CliError } {
+    let parts = s.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let .Some(p) = parts.get_view(i) else { continue }
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    if out.is_empty() {
+        fail CliError.BadArg { message: "empty bind-hosts list" }
+    }
+    out
+}
+
+priv fn shift_port(base: u16, offset: i64) -> u16 fails { CliError } {
+    let v = base.to_i64() + offset
+    if v <= 0 || v > 65535 {
+        fail CliError.BadArg { message: "shifted port out of range: $v" }
+    }
+    v.to_u16()
+}
+
+pub fn build_routes(
+    port_offset: i64,
+    host_4b: str,
+    port_4b: u16,
+    host_2b: str,
+    port_2b: u16,
+) -> Vec<RouteConfig> fails { CliError } {
+    [
+        RouteConfig {
+            port: shift_port(18225, port_offset)?,
+            name: "micro-judge",
+            label: "Proof Judge (4B LoRA 0)",
+            backend_host: host_4b.clone(),
+            backend_port: port_4b,
+            backend_service: "micro-llm-4b.service",
+            base_model: "Qwen3.5-4B-Q4_K_M.gguf",
+            lora_file: "lora_judge_4b.gguf",
+            lora_id: .Some(0),
+            shared_4b: true,
+        },
+        RouteConfig {
+            port: shift_port(18226, port_offset)?,
+            name: "micro-repair",
+            label: "JSON Repairer (2B dedicated)",
+            backend_host: host_2b.clone(),
+            backend_port: port_2b,
+            backend_service: "micro-llm-2b.service",
+            base_model: "Qwen3.5-2B-Q4_K_M.gguf",
+            lora_file: "lora_repair_2b.gguf",
+            lora_id: .None,
+            shared_4b: false,
+        },
+        RouteConfig {
+            port: shift_port(18227, port_offset)?,
+            name: "micro-triage",
+            label: "Email Triage (4B LoRA 1)",
+            backend_host: host_4b.clone(),
+            backend_port: port_4b,
+            backend_service: "micro-llm-4b.service",
+            base_model: "Qwen3.5-4B-Q4_K_M.gguf",
+            lora_file: "lora_triage_4b.gguf",
+            lora_id: .Some(1),
+            shared_4b: true,
+        },
+        RouteConfig {
+            port: shift_port(18228, port_offset)?,
+            name: "micro-rewrite",
+            label: "Summary Rewriter (4B LoRA 2)",
+            backend_host: host_4b.clone(),
+            backend_port: port_4b,
+            backend_service: "micro-llm-4b.service",
+            base_model: "Qwen3.5-4B-Q4_K_M.gguf",
+            lora_file: "lora_rewrite_4b.gguf",
+            lora_id: .Some(2),
+            shared_4b: true,
+        },
+    ]
+}
+
+pub fn parse_args(args: Vec<str>, env_ov: EnvOverrides) -> RouterConfig fails { CliError } {
+    let bind_hosts: Vec<str> = ["127.0.0.1"]
+    let port_offset: i64 = 0
+    let host_4b = "127.0.0.1"
+    let port_4b: u16 = 18230
+    let host_2b = "127.0.0.1"
+    let port_2b: u16 = 18231
+    let workers: u64 = DEFAULT_WORKERS
+    let quiet = false
+
+    if env_ov.bind_hosts is .Some(v) {
+        bind_hosts = parse_bind_hosts_csv(v)?
+    }
+    if env_ov.port_offset is .Some(v) {
+        port_offset = try {
+            std.num.parse_i64(v.trim())?
+        } catch {
+            std.Malformed { .. } => fail CliError.BadArg { message: "invalid MROUTER_PORT_OFFSET: $v" }
+            std.Overflow { .. } => fail CliError.BadArg { message: "overflow MROUTER_PORT_OFFSET: $v" }
+        }
+    }
+    if env_ov.backend_4b is .Some(v) {
+        let (h, p) = parse_host_port(v)?
+        host_4b = h
+        port_4b = p
+    }
+    if env_ov.backend_2b is .Some(v) {
+        let (h, p) = parse_host_port(v)?
+        host_2b = h
+        port_2b = p
+    }
+    if env_ov.workers is .Some(v) {
+        workers = try {
+            std.num.parse_u64(v.trim())?
+        } catch {
+            std.Malformed { .. } => fail CliError.BadArg { message: "invalid MROUTER_WORKERS: $v" }
+            std.Overflow { .. } => fail CliError.BadArg { message: "overflow MROUTER_WORKERS: $v" }
+        }
+    }
+
+    let i: u64 = 0
+    while i < args.len() {
+        let .Some(arg) = args.get_view(i) else { break }
+        if arg == "--bind-hosts" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --bind-hosts" }
+            }
+            bind_hosts = parse_bind_hosts_csv(v)?
+        } else if arg == "--port-offset" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --port-offset" }
+            }
+            port_offset = try {
+                std.num.parse_i64(v.trim())?
+            } catch {
+                std.Malformed { .. } => fail CliError.BadArg { message: "invalid --port-offset: $v" }
+                std.Overflow { .. } => fail CliError.BadArg { message: "overflow --port-offset: $v" }
+            }
+        } else if arg == "--backend-4b" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --backend-4b" }
+            }
+            let (h, p) = parse_host_port(v)?
+            host_4b = h
+            port_4b = p
+        } else if arg == "--backend-2b" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --backend-2b" }
+            }
+            let (h, p) = parse_host_port(v)?
+            host_2b = h
+            port_2b = p
+        } else if arg == "--workers" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --workers" }
+            }
+            workers = try {
+                std.num.parse_u64(v.trim())?
+            } catch {
+                std.Malformed { .. } => fail CliError.BadArg { message: "invalid --workers: $v" }
+                std.Overflow { .. } => fail CliError.BadArg { message: "overflow --workers: $v" }
+            }
+        } else if arg == "--quiet" {
+            quiet = true
+        } else {
+            fail CliError.BadArg { message: "unknown argument: $arg" }
+        }
+        i += 1
+    }
+
+    if workers == 0 {
+        workers = 1
+    } else if workers > MAX_WORKERS {
+        workers = MAX_WORKERS
+    }
+
+    let routes = build_routes(port_offset, host_4b, port_4b, host_2b, port_2b)?
+    RouterConfig {
+        bind_hosts: bind_hosts,
+        routes: routes,
+        workers: workers,
+        quiet: quiet,
+    }
+}
+
+pub fn build_lora_adapters_payload(target_id: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("[")
+    for lid in 0u64..3u64 {
+        if lid > 0 {
+            out.push_str(", ")
+        }
+        out.push_str("{\"id\": ")
+        out.push_u64(lid)
+        out.push_str(", \"scale\": ")
+        if lid == target_id {
+            out.push_str("1.0")
+        } else {
+            out.push_str("0.0")
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+pub fn build_meta_json(
+    route: RouteConfig,
+    health_ok: bool,
+    latency_tenths_ms: u64,
+    svc: ServiceInfo,
+    active_4b_lora_raw: i64,
+    uptime_s: u64,
+    host_stats: HostStats,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("{\"ok\": ")
+    out.push_str(if health_ok { "true" } else { "false" })
+    out.push_str(", \"port\": ")
+    out.push_u64(route.port.to_u64())
+    out.push_str(", \"name\": ")
+    push_json_escaped_str(mut out, route.name)
+    out.push_str(", \"label\": ")
+    push_json_escaped_str(mut out, route.label)
+    out.push_str(", \"host\": \"node-1\", \"host_ip\": \"127.0.0.1\", \"backend_service\": ")
+    push_json_escaped_str(mut out, route.backend_service)
+    out.push_str(", \"backend_port\": ")
+    out.push_u64(route.backend_port.to_u64())
+    out.push_str(", \"active_state\": ")
+    push_json_escaped_str(mut out, svc.active_state)
+    out.push_str(", \"sub_state\": ")
+    push_json_escaped_str(mut out, svc.sub_state)
+    out.push_str(", \"rss_mb\": ")
+    push_tenths(mut out, svc.rss_mb_tenths)
+    out.push_str(", \"shared_backend\": ")
+    out.push_str(if route.shared_4b { "true" } else { "false" })
+    out.push_str(", \"base_model\": ")
+    push_json_escaped_str(mut out, route.base_model)
+    out.push_str(", \"lora_file\": ")
+    push_json_escaped_str(mut out, route.lora_file)
+    out.push_str(", \"lora_id\": ")
+    if route.lora_id is .Some(lid) {
+        out.push_u64(lid)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(", \"active_4b_lora_id\": ")
+    if route.shared_4b && active_4b_lora_raw >= 0 {
+        out.push_u64(active_4b_lora_raw.to_u64())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(", \"backend_health_ms\": ")
+    push_tenths(mut out, latency_tenths_ms)
+    out.push_str(", \"router_uptime_s\": ")
+    out.push_u64(uptime_s)
+    out.push_str(", \"host_stats\": {\"hostname\": ")
+    push_json_escaped_str(mut out, host_stats.hostname)
+    out.push_str(", \"tailscale_ip\": ")
+    push_json_escaped_str(mut out, host_stats.tailscale_ip)
+    out.push_str(", \"load_1m\": ")
+    push_hundredths(mut out, host_stats.load_1m_hundredths)
+    out.push_str(", \"mem_total_mb\": ")
+    push_tenths(mut out, host_stats.mem_total_mb_tenths)
+    out.push_str(", \"mem_avail_mb\": ")
+    push_tenths(mut out, host_stats.mem_avail_mb_tenths)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+pub fn build_error_json(err_msg: str, service_name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + err_msg.len())
+    out.push_str("{\"error\": ")
+    push_json_escaped_str(mut out, err_msg)
+    out.push_str(", \"service\": ")
+    push_json_escaped_str(mut out, service_name)
+    out.push_str(", \"host\": \"node-1\"}")
+    out.into_str_lossy()
+}
+
+priv fn ensure_4b_lora(
+    host: str,
+    port: u16,
+    target_id: u64,
+    active_4b_lora: std.sync.Atomic<i64>,
+) needs { std.sys.Net } fails { HttpError } {
+    if active_4b_lora.load(.Acquire) == target_id.to_i64() {
+        return
+    }
+    let payload = build_lora_adapters_payload(target_id)
+    let hdrs: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+    let resp = http_exchange(host, port, "POST", "/lora-adapters", hdrs, std.bytes.of_str(payload), 30)?
+    if resp.status != 200 {
+        let preview_len = if resp.body.len() > 200 { 200 } else { resp.body.len() }
+        let preview_b = std.bytes.Bytes.with_capacity(preview_len)
+        for i in 0..preview_len {
+            preview_b.push_byte(resp.body.byte(i))
+        }
+        let preview = preview_b.into_str_lossy()
+        fail HttpError.Backend { message: "POST /lora-adapters failed (${resp.status}): $preview" }
+    }
+    active_4b_lora.store(target_id.to_i64(), .Release)
+}
+
+priv fn handle_meta_request(
+    client_fd: std.os.Fd,
+    route: RouteConfig,
+    active_4b_lora: std.sync.Atomic<i64>,
+    start_ns: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let t0 = std.sys.Clock.now()
+    let empty_hdrs: Vec<Header> = []
+    let empty_body = std.bytes.Bytes.new()
+    let health_ok = match (try http_exchange(route.backend_host, route.backend_port, "GET", "/health", empty_hdrs, empty_body.view_of(), 3)) {
+        .Ok(resp) => resp.status == 200
+        .Err(_) => false
+    }
+    let elapsed_ns = std.sys.Clock.now() - t0
+    // Convert ns to tenths of ms rounded: (ns + 50_000) / 100_000
+    let latency_tenths = (elapsed_ns + 50_000) / 100_000
+    let svc = query_service_info(route.backend_service)
+    let host_stats = query_host_stats()
+    let uptime_s = (std.sys.Clock.now() - start_ns) / 1_000_000_000
+    let active_id = active_4b_lora.load(.Acquire)
+    let json = build_meta_json(route, health_ok, latency_tenths, svc, active_id, uptime_s, host_stats)
+    let code: u16 = if health_ok { 200 } else { 503 }
+    write_json_response(client_fd, code, json)
+}
+
+priv fn forward_request(
+    client_fd: std.os.Fd,
+    route: RouteConfig,
+    method: str,
+    path: str,
+    fwd_headers: Vec<Header>,
+    body: [u8],
+) needs { std.sys.Net } fails { HttpError } {
+    let resp = http_exchange(route.backend_host, route.backend_port, method, path, fwd_headers, body, 300)?
+    write_http_response(client_fd, resp.status, resp.reason, resp.headers, resp.body.view_of())
+}
+
+priv fn dispatch_proxy_request(
+    client_fd: std.os.Fd,
+    route: RouteConfig,
+    method: str,
+    path: str,
+    fwd_headers: Vec<Header>,
+    body: [u8],
+    needs_lock: bool,
+    lock_4b: std.sync.Shared<std.sync.Mutex<u64>>,
+    lock_2b: std.sync.Shared<std.sync.Mutex<u64>>,
+    active_4b_lora: std.sync.Atomic<i64>,
+) needs { std.sys.Net } fails { HttpError } {
+    if needs_lock {
+        if route.shared_4b {
+            std.sync.Shared.with_mutex(lock_4b) { mut _guard =>
+                if route.lora_id is .Some(tid) {
+                    ensure_4b_lora(route.backend_host, route.backend_port, tid, active_4b_lora)?
+                }
+                forward_request(client_fd, route, method, path, fwd_headers, body)?
+            }
+        } else {
+            std.sync.Shared.with_mutex(lock_2b) { mut _guard =>
+                forward_request(client_fd, route, method, path, fwd_headers, body)?
+            }
+        }
+    } else {
+        forward_request(client_fd, route, method, path, fwd_headers, body)?
+    }
+}
+
+priv fn handle_http_connection(
+    client_fd: std.os.Fd,
+    route: RouteConfig,
+    lock_4b: std.sync.Shared<std.sync.Mutex<u64>>,
+    lock_2b: std.sync.Shared<std.sync.Mutex<u64>>,
+    active_4b_lora: std.sync.Atomic<i64>,
+    start_ns: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let req = match (try read_http_request(client_fd)) {
+        .Ok(r) => r
+        .Err(_) => return
+    }
+
+    if req.method != "GET" && req.method != "POST" && req.method != "OPTIONS" {
+        let err_json = build_error_json("unsupported method: ${req.method}", route.name)
+        write_json_response(client_fd, 501, err_json)
+        return
+    }
+
+    if req.path == "/router-meta" || req.path == "/router-status" {
+        handle_meta_request(client_fd, route, active_4b_lora, start_ns)
+        return
+    }
+
+    let fwd_headers: Vec<Header> = []
+    for i in 0..req.headers.len() {
+        let .Some(h) = req.headers.get_view(i) else { continue }
+        if is_req_hop_by_hop(ascii_lower(h.name)) {
+            continue
+        }
+        fwd_headers.push(Header { name: h.name.clone(), value: h.value.clone() })
+    }
+
+    let needs_lock = req.method == "POST" && req.path != "/health" && req.path != "/metrics"
+
+    let fwd_res = try dispatch_proxy_request(
+        client_fd,
+        route,
+        req.method,
+        req.path,
+        fwd_headers,
+        req.body.view_of(),
+        needs_lock,
+        lock_4b,
+        lock_2b,
+        active_4b_lora,
+    )
+
+    match (move fwd_res) {
+        .Ok(()) => {}
+        .Err(HttpError.BadRequest { message }) => {
+            let err_json = build_error_json(message, route.name)
+            write_json_response(client_fd, 502, err_json)
+        }
+        .Err(HttpError.Backend { message }) => {
+            let err_json = build_error_json(message, route.name)
+            write_json_response(client_fd, 502, err_json)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AcceptedConn {
+    pub route_idx: u64,
+    pub client_raw: i32,
+}
+
+@derive(Copy)
+priv struct BoundListener {
+    pub raw_fd: i32,
+    pub route_idx: u64,
+}
+
+priv fn fd_close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn fd_accept_nonblocking(raw: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    match (try std.sys.Net.accept_nonblocking(fd)) {
+        .Ok(client) => {
+            let _ = std.os.into_raw(move fd)
+            client
+        }
+        .Err(e) => {
+            let _ = std.os.into_raw(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn cleanup_listeners(mut poller: std.sys.Poller, listeners: Vec<BoundListener>) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..listeners.len() {
+        let .Some(ls) = listeners.get_cloned(i) else { continue }
+        match (try std.sys.Poll.deregister(mut poller, ls.raw_fd)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+        fd_close_raw(ls.raw_fd)
+    }
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn run_accept_loop(
+    mut poller: std.sys.Poller,
+    listeners: Vec<BoundListener>,
+    ch: std.sync.Channel<AcceptedConn>,
+    watch_signals: bool,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128)
+    let running = true
+    while running {
+        if stop_flag.load(.Acquire) {
+            break
+        }
+        let wait_ns: Option<u64> = if watch_signals { .Some(500_000_000) } else { .Some(25_000_000) }
+        let n: u64 = 0
+        let ok = true
+        match (try std.sys.Poll.wait(mut poller, mut events, wait_ns)) {
+            .Ok(k) => { n = k }
+            .Err(_) => { ok = false }
+        }
+        if !ok {
+            continue
+        }
+        for ei in 0..n {
+            let .Some(ev) = events.get_cloned(ei) else { continue }
+            let raw_tok = ev.token.raw
+            if raw_tok == TOKEN_SIGNAL {
+                running = false
+                continue
+            }
+            if raw_tok >= TOKEN_LISTENER_BASE {
+                let lidx = raw_tok - TOKEN_LISTENER_BASE
+                let .Some(ls) = listeners.get_cloned(lidx) else { continue }
+                loop {
+                    let cfd = match (try fd_accept_nonblocking(ls.raw_fd)) {
+                        .Ok(f) => f
+                        .Err(_) => break
+                    }
+                    let raw = std.os.into_raw(move cfd)
+                    let item = AcceptedConn { route_idx: ls.route_idx, client_raw: raw }
+                    match (ch.try_send(item)) {
+                        .Ok(()) => {}
+                        .Err(.Full { item: dropped }) => {
+                            fd_close_raw(dropped.client_raw)
+                        }
+                        .Err(.Closed { item: dropped }) => {
+                            fd_close_raw(dropped.client_raw)
+                            running = false
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_router(
+    cfg: RouterConfig,
+    watch_signals: bool,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let poller = std.sys.Poll.open()?
+    let listeners: Vec<BoundListener> = []
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 512 }
+
+    for ridx in 0..cfg.routes.len() {
+        let .Some(route) = cfg.routes.get_view(ridx) else { continue }
+        for hidx in 0..cfg.bind_hosts.len() {
+            let .Some(host) = cfg.bind_hosts.get_view(hidx) else { continue }
+            let addr = match (try std.sys.SocketAddr.parse_ip(host, route.port)) {
+                .Ok(a) => a
+                .Err(e) => {
+                    cleanup_listeners(mut poller, listeners)
+                    fail e
+                }
+            }
+            let lfd = match (try std.sys.Net.listen(addr, opts)) {
+                .Ok(f) => f
+                .Err(e) => {
+                    cleanup_listeners(mut poller, listeners)
+                    fail e
+                }
+            }
+            match (try std.sys.Net.set_nonblocking(lfd, true)) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move lfd)
+                    cleanup_listeners(mut poller, listeners)
+                    fail e
+                }
+            }
+            let raw = std.os.into_raw(move lfd)
+            let tok = std.sys.Token { raw: TOKEN_LISTENER_BASE + listeners.len() }
+            match (try std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    fd_close_raw(raw)
+                    cleanup_listeners(mut poller, listeners)
+                    fail e
+                }
+            }
+            listeners.push(BoundListener { raw_fd: raw, route_idx: ridx })
+            if !cfg.quiet {
+                let line = "[micro-router] listening on $host:${route.port} -> ${route.name}\n"
+                match (try std.sys.Stdio.write_out(line)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+            }
+        }
+    }
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = if watch_signals {
+        let sigs: Vec<std.sys.Signal> = [.Int, .Term]
+        let w = match (try std.sys.Signals.open(sigs)) {
+            .Ok(sw) => sw
+            .Err(e) => {
+                cleanup_listeners(mut poller, listeners)
+                fail e
+            }
+        }
+        if std.sys.Signals.poll_fd(w) is .Some(bfd) {
+            match (try std.sys.Poll.register_fd(mut poller, bfd, std.sys.Token { raw: TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    match (try std.sys.Signals.close(move w)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+                    cleanup_listeners(mut poller, listeners)
+                    fail e
+                }
+            }
+        }
+        .Some(move w)
+    } else {
+        .None
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let lock_4b = std.sync.Shared.new_mutex<u64>(0)
+    let lock_2b = std.sync.Shared.new_mutex<u64>(0)
+    let active_4b_lora = std.sync.Atomic.new<i64>(-1)
+    let ch = std.sync.Channel.new<AcceptedConn>(ACCEPT_QUEUE_CAP)
+
+    scope {
+        let workers_task = fork {
+            std.tasks.parallel_for(cfg.workers) { _wid =>
+                let l4 = std.sync.Shared.share(lock_4b)
+                let l2 = std.sync.Shared.share(lock_2b)
+                loop {
+                    let conn = match (try ch.recv()) {
+                        .Ok(item) => item
+                        .Err(_) => break
+                    }
+                    let cfd = std.os.from_raw(conn.client_raw)
+                    let ok_blk = match (try std.sys.Net.set_nonblocking(cfd, false)) {
+                        .Ok(()) => true
+                        .Err(_) => false
+                    }
+                    if ok_blk {
+                        if cfg.routes.get_view(conn.route_idx) is .Some(route) {
+                            handle_http_connection(cfd, route, l4, l2, active_4b_lora, start_ns)
+                        }
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+                std.sync.Shared.release_mutex(move l4)
+                std.sync.Shared.release_mutex(move l2)
+            }
+        }
+
+        run_accept_loop(mut poller, listeners, ch, watch_signals, stop_flag)
+        std.sync.Channel.close(ch)
+        std.tasks.Task.join_ok(move workers_task)
+    }
+
+    // Drain any unread connections from channel so no FD leaks
+    loop {
+        match (ch.try_recv()) {
+            .Ok(item) => fd_close_raw(item.client_raw)
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move ch)
+    std.sync.Shared.release_mutex(move lock_4b)
+    std.sync.Shared.release_mutex(move lock_2b)
+
+    match (move sig_watcher) {
+        .Some(w) => {
+            match (try std.sys.Signals.close(move w)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+        }
+        .None => {}
+    }
+    cleanup_listeners(mut poller, listeners)
+}

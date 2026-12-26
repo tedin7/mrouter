@@ -1,0 +1,30 @@
+namespace micro_router;
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Read all CLI args and env vars on main() BEFORE any fork/parallel_for!
+        let raw_args = std.os.args()
+        let env_ov = read_env_overrides()
+        let cfg = match (try parse_args(raw_args, env_ov)) {
+            .Ok(c) => c
+            .Err(CliError.BadArg { message }) => {
+                std.sys.Stdio.eprintln("[micro-router] error: $message")
+                return 2
+            }
+        }
+        let stop = std.sync.Atomic.new(false)
+        try {
+            run_router(cfg, true, stop)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("[micro-router] io error: $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("[micro-router] invalid IP address in config")
+                2
+            }
+        }
+    }
+}

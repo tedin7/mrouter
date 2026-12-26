@@ -1,0 +1,4 @@
+Package {
+    name: "micro_proxy"
+    entry: "micro_proxy.main"
+}

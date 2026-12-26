@@ -1,0 +1,287 @@
+namespace micro_router;
+
+@derive(std.Eq)
+pub struct ServiceInfo {
+    pub active_state: str,
+    pub sub_state: str,
+    pub pid: u64,
+    pub rss_mb_tenths: u64,
+}
+
+@derive(std.Eq)
+pub struct HostStats {
+    pub hostname: str,
+    pub tailscale_ip: str,
+    pub load_1m_hundredths: u64,
+    pub mem_total_mb_tenths: u64,
+    pub mem_avail_mb_tenths: u64,
+}
+
+pub fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_u64_or_zero(s: str) -> u64 {
+    let t = s.trim()
+    if t.is_empty() {
+        return 0
+    }
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+pub fn bytes_to_mb_tenths(bytes: u64) -> u64 {
+    (bytes * 10 + 524288) / 1048576
+}
+
+pub fn kib_to_mb_tenths(kib: u64) -> u64 {
+    (kib * 10 + 512) / 1024
+}
+
+pub fn parse_decimal_hundredths(s: str) -> u64 {
+    let t = s.trim()
+    if t.is_empty() {
+        return 0
+    }
+    match (try t.find(".")) {
+        .Ok(dot) => {
+            let whole = parse_u64_or_zero(t[0..dot])
+            let frac_str = t[dot + 1..t.len()]
+            let d0: u64 = if frac_str.len() > 0 && frac_str.byte(0) >= 48 && frac_str.byte(0) <= 57 {
+                (frac_str.byte(0) - 48).to_u64()
+            } else {
+                0
+            }
+            let d1: u64 = if frac_str.len() > 1 && frac_str.byte(1) >= 48 && frac_str.byte(1) <= 57 {
+                (frac_str.byte(1) - 48).to_u64()
+            } else {
+                0
+            }
+            let d2: u64 = if frac_str.len() > 2 && frac_str.byte(2) >= 48 && frac_str.byte(2) <= 57 {
+                (frac_str.byte(2) - 48).to_u64()
+            } else {
+                0
+            }
+            let carry: u64 = if d2 >= 5 { 1 } else { 0 }
+            whole * 100 + d0 * 10 + d1 + carry
+        }
+        .Err(_) => parse_u64_or_zero(t) * 100
+    }
+}
+
+pub fn push_tenths(mut out: std.bytes.Bytes, tenths: u64) {
+    out.push_u64(tenths / 10)
+    out.push_byte(46)
+    out.push_u64(tenths % 10)
+}
+
+pub fn push_hundredths(mut out: std.bytes.Bytes, hundredths: u64) {
+    out.push_u64(hundredths / 100)
+    out.push_byte(46)
+    let rem = hundredths % 100
+    if rem < 10 {
+        out.push_byte(48)
+        out.push_u64(rem)
+    } else if rem % 10 == 0 {
+        out.push_u64(rem / 10)
+    } else {
+        out.push_u64(rem)
+    }
+}
+
+pub fn parse_proc_kib_value(line: str) -> u64 {
+    let start: u64 = match (try line.find(":")) {
+        .Ok(pos) => pos + 1
+        .Err(_) => 0
+    }
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b >= 48 && b <= 57 {
+            break
+        }
+        i += 1
+    }
+    let j = i
+    while j < line.len() {
+        let b = line.byte(j)
+        if b < 48 || b > 57 {
+            break
+        }
+        j += 1
+    }
+    if j > i {
+        parse_u64_or_zero(line[i..j])
+    } else {
+        0
+    }
+}
+
+pub fn parse_proc_status_rss_tenths(status_text: str) -> u64 {
+    let lines = status_text.lines()
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if line.starts_with("VmRSS:") {
+            return kib_to_mb_tenths(parse_proc_kib_value(line))
+        }
+    }
+    0
+}
+
+pub fn parse_meminfo_tenths(meminfo_text: str) -> (u64, u64) {
+    let total_tenths: u64 = 0
+    let avail_tenths: u64 = 0
+    let lines = meminfo_text.lines()
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if line.starts_with("MemTotal:") {
+            total_tenths = kib_to_mb_tenths(parse_proc_kib_value(line))
+        } else if line.starts_with("MemAvailable:") {
+            avail_tenths = kib_to_mb_tenths(parse_proc_kib_value(line))
+        }
+    }
+    (total_tenths, avail_tenths)
+}
+
+pub fn parse_loadavg_1m_hundredths(loadavg_text: str) -> u64 {
+    let t = loadavg_text.trim()
+    let tok = match (try t.find(" ")) {
+        .Ok(sp) => t[0..sp].clone()
+        .Err(_) => t.clone()
+    }
+    parse_decimal_hundredths(tok)
+}
+
+pub fn parse_systemctl_output(out_text: str) -> (str, str, u64, Option<u64>) {
+    let active_state = "unknown"
+    let sub_state = "unknown"
+    let pid: u64 = 0
+    let mem_cur: Option<u64> = .None
+
+    let lines = out_text.lines()
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        match (try line.find("=")) {
+            .Ok(eq) => {
+                let k = line[0..eq]
+                let v = line[eq + 1..line.len()].trim()
+                if k == "ActiveState" {
+                    active_state = v
+                } else if k == "SubState" {
+                    sub_state = v
+                } else if k == "MainPID" {
+                    pid = parse_u64_or_zero(v)
+                } else if k == "MemoryCurrent" {
+                    if is_all_ascii_digits(v) {
+                        mem_cur = .Some(parse_u64_or_zero(v))
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    (active_state, sub_state, pid, mem_cur)
+}
+
+priv fn read_optional_proc_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn query_service_info(unit: str) -> ServiceInfo needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command("systemctl")
+    cmd.args.push("show")
+    cmd.args.push(unit.clone())
+    cmd.args.push("--property=ActiveState,SubState,MainPID,MemoryCurrent")
+    cmd.args.push("--no-pager")
+    cmd.timeout_ns = 2_000_000_000
+
+    let out_opt: Option<std.sys.Output> = match (try std.sys.Process.run_status(cmd)) {
+        .Ok(o) => .Some(o)
+        .Err(_) => .None
+    }
+    let .Some(output) = out_opt else {
+        return ServiceInfo {
+            active_state: "unknown",
+            sub_state: "unknown",
+            pid: 0,
+            rss_mb_tenths: 0,
+        }
+    }
+    let ok_exit = match (output.status) {
+        .Code { code } => code == 0
+        .Signal { .. } => false
+        .Unknown => false
+    }
+    if !ok_exit {
+        return ServiceInfo {
+            active_state: "unknown",
+            sub_state: "unknown",
+            pid: 0,
+            rss_mb_tenths: 0,
+        }
+    }
+    let (active_state, sub_state, pid, mem_cur) = parse_systemctl_output(output.stdout)
+    let rss_tenths: u64 = if mem_cur is .Some(bytes) {
+        bytes_to_mb_tenths(bytes)
+    } else if pid > 0 {
+        let p = "/proc/$pid/status"
+        if read_optional_proc_file(p) is .Some(text) {
+            parse_proc_status_rss_tenths(text)
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+    ServiceInfo {
+        active_state: active_state,
+        sub_state: sub_state,
+        pid: pid,
+        rss_mb_tenths: rss_tenths,
+    }
+}
+
+pub fn query_host_stats() -> HostStats needs { std.sys.Fs } {
+    let load_1m: u64 = if read_optional_proc_file("/proc/loadavg") is .Some(t) {
+        parse_loadavg_1m_hundredths(t)
+    } else {
+        0
+    }
+    let (mem_total, mem_avail) = if read_optional_proc_file("/proc/meminfo") is .Some(t) {
+        parse_meminfo_tenths(t)
+    } else {
+        (0u64, 0u64)
+    }
+    let eff_host = if read_optional_proc_file("/proc/sys/kernel/hostname") is .Some(raw) {
+        let h = raw.trim()
+        if h.is_empty() { "unknown" } else { h }
+    } else {
+        "unknown"
+    }
+
+    HostStats {
+        hostname: eff_host,
+        tailscale_ip: "198.51.100.10",
+        load_1m_hundredths: load_1m,
+        mem_total_mb_tenths: mem_total,
+        mem_avail_mb_tenths: mem_avail,
+    }
+}

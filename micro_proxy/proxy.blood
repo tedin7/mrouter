@@ -1,0 +1,959 @@
+namespace micro_proxy;
+
+pub const DEFAULT_BIND_HOST: str = "127.0.0.1"
+pub const DEFAULT_REMOTE_HOST: str = "198.51.100.10"
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10000
+pub const PIPE_BUF_SIZE: u64 = 65536
+pub const MAX_STEPS_PER_EVENT: u64 = 4
+
+priv const TOKEN_SIGNAL: u64 = 1
+priv const TOKEN_WAKE: u64 = 2
+priv const TOKEN_LISTENER_BASE: u64 = 1000
+priv const TOKEN_CONN_BASE: u64 = 10000
+
+priv const MASK_NONE: u8 = 0
+priv const MASK_READ: u8 = 1
+priv const MASK_WRITE: u8 = 2
+priv const MASK_RW: u8 = 3
+
+@derive(std.Eq, Copy)
+pub struct PortForward {
+    pub listen_port: u16,
+    pub remote_port: u16,
+}
+
+@derive(std.Eq)
+pub struct ProxyConfig {
+    pub bind_host: str,
+    pub remote_host: str,
+    pub forwards: Vec<PortForward>,
+    pub connect_timeout_ms: u64,
+    pub quiet: bool,
+}
+
+pub enum CliError {
+    BadArg { message: str },
+}
+
+pub fn default_config() -> ProxyConfig {
+    let forwards: Vec<PortForward> = [
+        PortForward { listen_port: 18225, remote_port: 18225 },
+        PortForward { listen_port: 18226, remote_port: 18226 },
+        PortForward { listen_port: 18227, remote_port: 18227 },
+        PortForward { listen_port: 18228, remote_port: 18228 },
+    ]
+    ProxyConfig {
+        bind_host: DEFAULT_BIND_HOST.clone(),
+        remote_host: DEFAULT_REMOTE_HOST.clone(),
+        forwards: forwards,
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+        quiet: false,
+    }
+}
+
+priv fn parse_port_u16(s: str) -> u16 fails { CliError } {
+    let trimmed = s.trim()
+    let v = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail CliError.BadArg { message: "invalid port: $trimmed" }
+        std.Overflow { .. } => fail CliError.BadArg { message: "port out of range: $trimmed" }
+    }
+    if v == 0 || v > 65535 {
+        fail CliError.BadArg { message: "port out of range: $trimmed" }
+    }
+    v.to_u16()
+}
+
+priv fn parse_port_list(s: str) -> Vec<u16> fails { CliError } {
+    let parts = s.split(",")
+    let out: Vec<u16> = []
+    for i in 0..parts.len() {
+        let .Some(p) = parts.get_view(i) else { continue }
+        let t = p.trim()
+        if t.is_empty() {
+            continue
+        }
+        out.push(parse_port_u16(t)?)
+    }
+    if out.is_empty() {
+        fail CliError.BadArg { message: "empty port list" }
+    }
+    out
+}
+
+priv fn parse_i64_arg(name: str, s: str) -> i64 fails { CliError } {
+    try {
+        std.num.parse_i64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fail CliError.BadArg { message: "invalid integer for $name: $s" }
+        std.Overflow { .. } => fail CliError.BadArg { message: "integer overflow for $name: $s" }
+    }
+}
+
+priv fn apply_offset(port: u16, offset: i64) -> u16 fails { CliError } {
+    let shifted = port.to_i64() + offset
+    if shifted <= 0 || shifted > 65535 {
+        fail CliError.BadArg { message: "shifted port out of range: $shifted" }
+    }
+    shifted.to_u16()
+}
+
+pub fn parse_args(args: Vec<str>) -> ProxyConfig fails { CliError } {
+    let bind_host = DEFAULT_BIND_HOST.clone()
+    let remote_host = DEFAULT_REMOTE_HOST.clone()
+    let base_ports: Vec<u16> = [18225, 18226, 18227, 18228]
+    let has_remote_ports = false
+    let remote_ports_raw: Vec<u16> = []
+    let port_offset: i64 = 0
+    let has_remote_offset = false
+    let remote_port_offset: i64 = 0
+    let connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    let quiet = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let .Some(arg) = args.get_view(i) else { break }
+        if arg == "--bind" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --bind" }
+            }
+            bind_host = v.to_owned()
+        } else if arg == "--remote" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --remote" }
+            }
+            remote_host = v.to_owned()
+        } else if arg == "--ports" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --ports" }
+            }
+            base_ports = parse_port_list(v)?
+        } else if arg == "--remote-ports" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --remote-ports" }
+            }
+            remote_ports_raw = parse_port_list(v)?
+            has_remote_ports = true
+        } else if arg == "--port-offset" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --port-offset" }
+            }
+            port_offset = parse_i64_arg("--port-offset", v)?
+        } else if arg == "--remote-port-offset" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --remote-port-offset" }
+            }
+            remote_port_offset = parse_i64_arg("--remote-port-offset", v)?
+            has_remote_offset = true
+        } else if arg == "--connect-timeout-ms" {
+            i += 1
+            let .Some(v) = args.get_view(i) else {
+                fail CliError.BadArg { message: "missing value for --connect-timeout-ms" }
+            }
+            let ms = try {
+                std.num.parse_u64(v.trim())?
+            } catch {
+                std.Malformed { .. } => fail CliError.BadArg { message: "invalid --connect-timeout-ms: $v" }
+                std.Overflow { .. } => fail CliError.BadArg { message: "overflow for --connect-timeout-ms: $v" }
+            }
+            if ms == 0 {
+                fail CliError.BadArg { message: "--connect-timeout-ms must be > 0" }
+            }
+            connect_timeout_ms = ms
+        } else if arg == "--quiet" {
+            quiet = true
+        } else {
+            fail CliError.BadArg { message: "unknown argument: $arg" }
+        }
+        i += 1
+    }
+
+    if has_remote_ports && remote_ports_raw.len() != base_ports.len() {
+        fail CliError.BadArg { message: "--remote-ports length must match --ports length" }
+    }
+
+    let eff_remote_offset = if has_remote_offset { remote_port_offset } else { port_offset }
+    let forwards: Vec<PortForward> = []
+    for idx in 0..base_ports.len() {
+        let .Some(bp) = base_ports.get_view(idx) else { continue }
+        let lp = apply_offset(bp, port_offset)?
+        let rp = if has_remote_ports {
+            let .Some(rbase) = remote_ports_raw.get_cloned(idx) else { continue }
+            if has_remote_offset {
+                apply_offset(rbase, remote_port_offset)?
+            } else {
+                rbase
+            }
+        } else {
+            apply_offset(bp, eff_remote_offset)?
+        }
+        forwards.push(PortForward { listen_port: lp, remote_port: rp })
+    }
+
+    ProxyConfig {
+        bind_host: bind_host,
+        remote_host: remote_host,
+        forwards: forwards,
+        connect_timeout_ms: connect_timeout_ms,
+        quiet: quiet,
+    }
+}
+
+@derive(Copy)
+priv struct ListenerSlot {
+    pub raw_fd: i32,
+    pub listen_port: u16,
+    pub remote_addr: std.sys.SocketAddr,
+}
+
+priv struct ConnSlot {
+    pub active: bool,
+    pub local_raw: i32,
+    pub remote_raw: i32,
+    pub connecting: bool,
+    pub deadline_ns: u64,
+    pub l2r_buf: std.bytes.Bytes,
+    pub l2r_off: u64,
+    pub r2l_buf: std.bytes.Bytes,
+    pub r2l_off: u64,
+    pub local_eof: bool,
+    pub remote_eof: bool,
+    pub local_shut_wr: bool,
+    pub remote_shut_wr: bool,
+    pub local_mask: u8,
+    pub remote_mask: u8,
+}
+
+priv fn empty_conn_slot() -> ConnSlot {
+    ConnSlot {
+        active: false,
+        local_raw: -1,
+        remote_raw: -1,
+        connecting: false,
+        deadline_ns: 0,
+        l2r_buf: std.bytes.Bytes.new(),
+        l2r_off: 0,
+        r2l_buf: std.bytes.Bytes.new(),
+        r2l_off: 0,
+        local_eof: false,
+        remote_eof: false,
+        local_shut_wr: false,
+        remote_shut_wr: false,
+        local_mask: MASK_NONE,
+        remote_mask: MASK_NONE,
+    }
+}
+
+priv fn interest_from_mask(mask: u8) -> std.sys.Interest {
+    if mask == MASK_RW {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if mask == MASK_READ {
+        std.sys.Interest.of(.Readable)
+    } else if mask == MASK_WRITE {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.empty()
+    }
+}
+
+priv fn fd_close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn fd_accept_nonblocking(raw: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    match (try std.sys.Net.accept_nonblocking(fd)) {
+        .Ok(client) => {
+            let _ = std.os.into_raw(move fd)
+            client
+        }
+        .Err(e) => {
+            let _ = std.os.into_raw(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn fd_connect_finish(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    match (try std.sys.Net.connect_finish(fd)) {
+        .Ok(()) => {
+            let _ = std.os.into_raw(move fd)
+        }
+        .Err(e) => {
+            let _ = std.os.into_raw(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn fd_recv_upto(raw: i32, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    match (try std.sys.Net.recv_upto(fd, mut buf, max_bytes)) {
+        .Ok(n) => {
+            let _ = std.os.into_raw(move fd)
+            n
+        }
+        .Err(e) => {
+            let _ = std.os.into_raw(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn fd_send_from(raw: i32, buf: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    match (try std.sys.Net.send_from(fd, buf, from)) {
+        .Ok(n) => {
+            let _ = std.os.into_raw(move fd)
+            n
+        }
+        .Err(e) => {
+            let _ = std.os.into_raw(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn fd_shutdown_write(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        match (try std.sys.Net.shutdown_write(fd)) {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+priv fn close_slot(mut poller: std.sys.Poller, mut slot: ConnSlot) needs { std.sys.Net, std.sys.Poll } {
+    if !slot.active {
+        return
+    }
+    if slot.local_raw >= 0 {
+        match (try std.sys.Poll.deregister(mut poller, slot.local_raw)) {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        fd_close_raw(slot.local_raw)
+        slot.local_raw = -1
+    }
+    if slot.remote_raw >= 0 {
+        match (try std.sys.Poll.deregister(mut poller, slot.remote_raw)) {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        fd_close_raw(slot.remote_raw)
+        slot.remote_raw = -1
+    }
+    slot.active = false
+    slot.connecting = false
+    slot.l2r_buf.clear()
+    slot.l2r_off = 0
+    slot.r2l_buf.clear()
+    slot.r2l_off = 0
+    slot.local_eof = false
+    slot.remote_eof = false
+    slot.local_shut_wr = false
+    slot.remote_shut_wr = false
+    slot.local_mask = MASK_NONE
+    slot.remote_mask = MASK_NONE
+}
+
+// Flushes pending bytes in `buf[off..]` to `dst_raw`.
+// Returns false on fatal I/O error (connection should close).
+priv fn flush_buf(dst_raw: i32, mut buf: std.bytes.Bytes, mut off: u64) -> bool needs { std.sys.Net } {
+    while off < buf.len() {
+        match (try fd_send_from(dst_raw, buf, off)) {
+            .Ok(n) => {
+                if n == 0 {
+                    return true
+                }
+                off += n
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    return true
+                }
+                return false
+            }
+        }
+    }
+    buf.clear()
+    off = 0
+    true
+}
+
+// Pumps one direction: src_raw -> dst_raw using buf/off.
+// Returns false on fatal I/O error (connection should close).
+// Pumps local -> remote on `slot`. Returns false on fatal I/O error.
+priv fn pump_l2r(mut slot: ConnSlot) -> bool needs { std.sys.Net } {
+    if slot.l2r_off < slot.l2r_buf.len() {
+        if !flush_buf(slot.remote_raw, mut slot.l2r_buf, mut slot.l2r_off) {
+            return false
+        }
+    }
+    let steps: u64 = 0
+    while slot.l2r_off == slot.l2r_buf.len() && !slot.local_eof && steps < MAX_STEPS_PER_EVENT {
+        slot.l2r_buf.clear()
+        slot.l2r_off = 0
+        match (try fd_recv_upto(slot.local_raw, mut slot.l2r_buf, PIPE_BUF_SIZE)) {
+            .Ok(n) => {
+                if n == 0 {
+                    slot.local_eof = true
+                    break
+                }
+                if !flush_buf(slot.remote_raw, mut slot.l2r_buf, mut slot.l2r_off) {
+                    return false
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    break
+                }
+                return false
+            }
+        }
+        steps += 1
+    }
+    if slot.local_eof && slot.l2r_off == slot.l2r_buf.len() && !slot.remote_shut_wr {
+        fd_shutdown_write(slot.remote_raw)
+        slot.remote_shut_wr = true
+    }
+    true
+}
+
+// Pumps remote -> local on `slot`. Returns false on fatal I/O error.
+priv fn pump_r2l(mut slot: ConnSlot) -> bool needs { std.sys.Net } {
+    if slot.r2l_off < slot.r2l_buf.len() {
+        if !flush_buf(slot.local_raw, mut slot.r2l_buf, mut slot.r2l_off) {
+            return false
+        }
+    }
+    let steps: u64 = 0
+    while slot.r2l_off == slot.r2l_buf.len() && !slot.remote_eof && steps < MAX_STEPS_PER_EVENT {
+        slot.r2l_buf.clear()
+        slot.r2l_off = 0
+        match (try fd_recv_upto(slot.remote_raw, mut slot.r2l_buf, PIPE_BUF_SIZE)) {
+            .Ok(n) => {
+                if n == 0 {
+                    slot.remote_eof = true
+                    break
+                }
+                if !flush_buf(slot.local_raw, mut slot.r2l_buf, mut slot.r2l_off) {
+                    return false
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    break
+                }
+                return false
+            }
+        }
+        steps += 1
+    }
+    if slot.remote_eof && slot.r2l_off == slot.r2l_buf.len() && !slot.local_shut_wr {
+        fd_shutdown_write(slot.local_raw)
+        slot.local_shut_wr = true
+    }
+    true
+}
+
+priv fn update_fd_interest(
+    mut poller: std.sys.Poller,
+    raw_fd: i32,
+    tok: std.sys.Token,
+    old_mask: u8,
+    new_mask: u8,
+) -> bool needs { std.sys.Poll } {
+    if old_mask == new_mask {
+        return true
+    }
+    if new_mask == MASK_NONE {
+        match (try std.sys.Poll.deregister(mut poller, raw_fd)) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    } else if old_mask == MASK_NONE {
+        match (try std.sys.Poll.register(mut poller, raw_fd, tok, interest_from_mask(new_mask))) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    } else {
+        match (try std.sys.Poll.modify(mut poller, raw_fd, tok, interest_from_mask(new_mask))) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    }
+}
+
+priv fn sync_slot_interests(mut poller: std.sys.Poller, idx: u64, mut slot: ConnSlot) -> bool needs { std.sys.Poll } {
+    let want_local: u8 = MASK_NONE
+    if !slot.local_eof && slot.l2r_off == slot.l2r_buf.len() {
+        want_local += MASK_READ
+    }
+    if slot.r2l_off < slot.r2l_buf.len() {
+        want_local += MASK_WRITE
+    }
+
+    let want_remote: u8 = MASK_NONE
+    if !slot.remote_eof && slot.r2l_off == slot.r2l_buf.len() {
+        want_remote += MASK_READ
+    }
+    if slot.l2r_off < slot.l2r_buf.len() {
+        want_remote += MASK_WRITE
+    }
+
+    let ltok = std.sys.Token { raw: TOKEN_CONN_BASE + idx * 2 }
+    if !update_fd_interest(mut poller, slot.local_raw, ltok, slot.local_mask, want_local) {
+        return false
+    }
+    slot.local_mask = want_local
+
+    let rtok = std.sys.Token { raw: TOKEN_CONN_BASE + idx * 2 + 1 }
+    if !update_fd_interest(mut poller, slot.remote_raw, rtok, slot.remote_mask, want_remote) {
+        return false
+    }
+    slot.remote_mask = want_remote
+    true
+}
+
+priv fn alloc_slot(mut slots: Vec<ConnSlot>, mut free_list: Vec<u64>) -> u64 {
+    match (try free_list.pop()) {
+        .Ok(idx) => idx
+        .Err(_) => {
+            let idx = slots.len()
+            slots.push(empty_conn_slot())
+            idx
+        }
+    }
+}
+
+priv fn take_slot(mut slots: Vec<ConnSlot>, idx: u64) -> ConnSlot {
+    match (try std.Vec.replace(mut slots, idx, empty_conn_slot())) {
+        .Ok(v) => v
+        .Err(_) => empty_conn_slot()
+    }
+}
+
+priv fn put_slot(mut slots: Vec<ConnSlot>, idx: u64, move slot: ConnSlot) {
+    match (try std.Vec.replace(mut slots, idx, move slot)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn cleanup_all(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<ConnSlot>,
+    listeners: Vec<ListenerSlot>,
+) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..slots.len() {
+        let s = take_slot(mut slots, i)
+        close_slot(mut poller, mut s)
+    }
+    for i in 0..listeners.len() {
+        let .Some(ls) = listeners.get_view(i) else { continue }
+        fd_close_raw(ls.raw_fd)
+    }
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn accept_listener_conns(
+    mut poller: std.sys.Poller,
+    lraw: i32,
+    raddr: std.sys.SocketAddr,
+    timeout_ns: u64,
+    mut slots: Vec<ConnSlot>,
+    mut free_list: Vec<u64>,
+    mut connecting_count: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let client_fd = match (try fd_accept_nonblocking(lraw)) {
+            .Ok(cfd) => cfd
+            .Err(_) => break
+        }
+        let c_start = match (try std.sys.Net.connect_start(raddr)) {
+            .Ok(st) => st
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client_fd)
+                continue
+            }
+        }
+        let is_connecting = false
+        let remote_raw: i32 = match (move c_start) {
+            .Connected { fd } => std.os.into_raw(move fd)
+            .InProgress { fd } => {
+                is_connecting = true
+                std.os.into_raw(move fd)
+            }
+        }
+        let local_raw = std.os.into_raw(move client_fd)
+        let sidx = alloc_slot(mut slots, mut free_list)
+        let ltok = std.sys.Token { raw: TOKEN_CONN_BASE + sidx * 2 }
+        let rtok = std.sys.Token { raw: TOKEN_CONN_BASE + sidx * 2 + 1 }
+        let lmask: u8 = if is_connecting { MASK_NONE } else { MASK_READ }
+        let rmask: u8 = if is_connecting { MASK_WRITE } else { MASK_READ }
+        let ok_l = if lmask == MASK_NONE {
+            true
+        } else {
+            match (try std.sys.Poll.register(mut poller, local_raw, ltok, interest_from_mask(lmask))) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+        }
+        let ok_r = if ok_l {
+            match (try std.sys.Poll.register(mut poller, remote_raw, rtok, interest_from_mask(rmask))) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+        } else {
+            false
+        }
+        if !ok_l || !ok_r {
+            match (try std.sys.Poll.deregister(mut poller, local_raw)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+            match (try std.sys.Poll.deregister(mut poller, remote_raw)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+            fd_close_raw(local_raw)
+            fd_close_raw(remote_raw)
+            free_list.push(sidx)
+            continue
+        }
+        let now = std.sys.Clock.now()
+        let slot = ConnSlot {
+            active: true,
+            local_raw: local_raw,
+            remote_raw: remote_raw,
+            connecting: is_connecting,
+            deadline_ns: now + timeout_ns,
+            l2r_buf: std.bytes.Bytes.with_capacity(4096),
+            l2r_off: 0,
+            r2l_buf: std.bytes.Bytes.with_capacity(4096),
+            r2l_off: 0,
+            local_eof: false,
+            remote_eof: false,
+            local_shut_wr: false,
+            remote_shut_wr: false,
+            local_mask: lmask,
+            remote_mask: rmask,
+        }
+        put_slot(mut slots, sidx, move slot)
+        if is_connecting {
+            connecting_count += 1
+        }
+    }
+}
+
+priv fn handle_conn_event(
+    mut poller: std.sys.Poller,
+    sidx: u64,
+    is_remote: bool,
+    ev: std.sys.PollEvent,
+    mut slots: Vec<ConnSlot>,
+    mut free_list: Vec<u64>,
+    mut connecting_count: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if sidx >= slots.len() {
+        return
+    }
+    let slot = take_slot(mut slots, sidx)
+    if !slot.active {
+        put_slot(mut slots, sidx, move slot)
+        return
+    }
+
+    let should_close = false
+    if slot.connecting {
+        if is_remote && (ev.writable || ev.error || ev.hangup) {
+            match (try fd_connect_finish(slot.remote_raw)) {
+                .Ok(()) => {
+                    slot.connecting = false
+                    if connecting_count > 0 {
+                        connecting_count -= 1
+                    }
+                    if !sync_slot_interests(mut poller, sidx, mut slot) {
+                        should_close = true
+                    }
+                }
+                .Err(_) => {
+                    if connecting_count > 0 {
+                        connecting_count -= 1
+                    }
+                    should_close = true
+                }
+            }
+        }
+    } else if ev.error {
+        should_close = true
+    } else {
+        if !is_remote {
+            if ev.readable || ev.hangup {
+                if !pump_l2r(mut slot) {
+                    should_close = true
+                }
+            }
+            if !should_close && ev.writable && slot.r2l_off < slot.r2l_buf.len() {
+                if !flush_buf(slot.local_raw, mut slot.r2l_buf, mut slot.r2l_off) {
+                    should_close = true
+                } else if slot.remote_eof && slot.r2l_off == slot.r2l_buf.len() && !slot.local_shut_wr {
+                    fd_shutdown_write(slot.local_raw)
+                    slot.local_shut_wr = true
+                }
+            }
+        } else {
+            if ev.readable || ev.hangup {
+                if !pump_r2l(mut slot) {
+                    should_close = true
+                }
+            }
+            if !should_close && ev.writable && slot.l2r_off < slot.l2r_buf.len() {
+                if !flush_buf(slot.remote_raw, mut slot.l2r_buf, mut slot.l2r_off) {
+                    should_close = true
+                } else if slot.local_eof && slot.l2r_off == slot.l2r_buf.len() && !slot.remote_shut_wr {
+                    fd_shutdown_write(slot.remote_raw)
+                    slot.remote_shut_wr = true
+                }
+            }
+        }
+
+        if !should_close {
+            if slot.local_shut_wr && slot.remote_shut_wr {
+                should_close = true
+            } else if !sync_slot_interests(mut poller, sidx, mut slot) {
+                should_close = true
+            }
+        }
+    }
+
+    if should_close {
+        close_slot(mut poller, mut slot)
+        free_list.push(sidx)
+    }
+    put_slot(mut slots, sidx, move slot)
+}
+
+priv fn run_proxy_event_loop(
+    mut poller: std.sys.Poller,
+    listeners: Vec<ListenerSlot>,
+    mut slots: Vec<ConnSlot>,
+    mut free_list: Vec<u64>,
+    watch_signals: bool,
+    timeout_ns: u64,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    let connecting_count: u64 = 0
+    let running = true
+
+    while running {
+        if stop_flag.load(.Acquire) {
+            break
+        }
+        let wait_ns: Option<u64> = if connecting_count > 0 {
+            .Some(100_000_000)
+        } else if !watch_signals {
+            .Some(25_000_000)
+        } else {
+            .Some(500_000_000)
+        }
+
+        let n: u64 = 0
+        let wait_ok = true
+        match (try std.sys.Poll.wait(mut poller, mut events, wait_ns)) {
+            .Ok(count) => { n = count }
+            .Err(_) => { wait_ok = false }
+        }
+        if !wait_ok {
+            continue
+        }
+
+        for ei in 0..n {
+            let .Some(ev) = events.get_cloned(ei) else { continue }
+            let raw_tok = ev.token.raw
+
+            if raw_tok == TOKEN_SIGNAL {
+                running = false
+                continue
+            }
+            if raw_tok == TOKEN_WAKE {
+                if stop_flag.load(.Acquire) {
+                    running = false
+                }
+                continue
+            }
+            if raw_tok >= TOKEN_LISTENER_BASE && raw_tok < TOKEN_CONN_BASE {
+                let lidx = raw_tok - TOKEN_LISTENER_BASE
+                let .Some(ls) = listeners.get_cloned(lidx) else { continue }
+                accept_listener_conns(
+                    mut poller,
+                    ls.raw_fd,
+                    ls.remote_addr,
+                    timeout_ns,
+                    mut slots,
+                    mut free_list,
+                    mut connecting_count,
+                )
+                continue
+            }
+            if raw_tok >= TOKEN_CONN_BASE {
+                let rel = raw_tok - TOKEN_CONN_BASE
+                handle_conn_event(
+                    mut poller,
+                    rel / 2,
+                    (rel % 2) == 1,
+                    ev,
+                    mut slots,
+                    mut free_list,
+                    mut connecting_count,
+                )
+            }
+        }
+
+        if connecting_count > 0 {
+            let now = std.sys.Clock.now()
+            for sidx in 0..slots.len() {
+                let slot = take_slot(mut slots, sidx)
+                if slot.active && slot.connecting && now >= slot.deadline_ns {
+                    close_slot(mut poller, mut slot)
+                    free_list.push(sidx)
+                    if connecting_count > 0 {
+                        connecting_count -= 1
+                    }
+                }
+                put_slot(mut slots, sidx, move slot)
+            }
+        }
+    }
+}
+
+pub fn run_proxy(
+    cfg: ProxyConfig,
+    watch_signals: bool,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let poller = std.sys.Poll.open()?
+    let listeners: Vec<ListenerSlot> = []
+    let slots: Vec<ConnSlot> = []
+    let free_list: Vec<u64> = []
+
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 512 }
+    for i in 0..cfg.forwards.len() {
+        let .Some(fwd) = cfg.forwards.get_view(i) else { continue }
+        let bind_addr = match (try std.sys.SocketAddr.parse_ip(cfg.bind_host, fwd.listen_port)) {
+            .Ok(a) => a
+            .Err(e) => {
+                cleanup_all(mut poller, mut slots, listeners)
+                fail e
+            }
+        }
+        let remote_addr = match (try std.sys.SocketAddr.parse_ip(cfg.remote_host, fwd.remote_port)) {
+            .Ok(a) => a
+            .Err(e) => {
+                cleanup_all(mut poller, mut slots, listeners)
+                fail e
+            }
+        }
+        let lfd = match (try std.sys.Net.listen(bind_addr, opts)) {
+            .Ok(f) => f
+            .Err(e) => {
+                cleanup_all(mut poller, mut slots, listeners)
+                fail e
+            }
+        }
+        match (try std.sys.Net.set_nonblocking(lfd, true)) {
+            .Ok(()) => {}
+            .Err(e) => {
+                std.sys.Net.close_quiet(move lfd)
+                cleanup_all(mut poller, mut slots, listeners)
+                fail e
+            }
+        }
+        let actual_port = match (try std.sys.Net.local_port(lfd)) {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Net.close_quiet(move lfd)
+                cleanup_all(mut poller, mut slots, listeners)
+                fail e
+            }
+        }
+        let raw = std.os.into_raw(move lfd)
+        let tok = std.sys.Token { raw: TOKEN_LISTENER_BASE + listeners.len() }
+        match (try std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))) {
+            .Ok(()) => {}
+            .Err(e) => {
+                fd_close_raw(raw)
+                cleanup_all(mut poller, mut slots, listeners)
+                fail e
+            }
+        }
+        listeners.push(ListenerSlot { raw_fd: raw, listen_port: actual_port, remote_addr: remote_addr })
+        if !cfg.quiet {
+            let line = "[micro-proxy] ${cfg.bind_host}:$actual_port -> ${cfg.remote_host}:${fwd.remote_port}
+"
+            match (try std.sys.Stdio.write_out(line)) {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = if watch_signals {
+        let sigs: Vec<std.sys.Signal> = [.Int, .Term]
+        let w = match (try std.sys.Signals.open(sigs)) {
+            .Ok(sw) => sw
+            .Err(e) => {
+                cleanup_all(mut poller, mut slots, listeners)
+                fail e
+            }
+        }
+        if std.sys.Signals.poll_fd(w) is .Some(bfd) {
+            match (try std.sys.Poll.register_fd(mut poller, bfd, std.sys.Token { raw: TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    match (try std.sys.Signals.close(move w)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+                    cleanup_all(mut poller, mut slots, listeners)
+                    fail e
+                }
+            }
+        }
+        .Some(move w)
+    } else {
+        .None
+    }
+
+    let timeout_ns: u64 = cfg.connect_timeout_ms * 1_000_000
+    run_proxy_event_loop(mut poller, listeners, mut slots, mut free_list, watch_signals, timeout_ns, stop_flag)
+
+    match (move sig_watcher) {
+        .Some(w) => {
+            match (try std.sys.Signals.close(move w)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+        }
+        .None => {}
+    }
+    cleanup_all(mut poller, mut slots, listeners)
+}

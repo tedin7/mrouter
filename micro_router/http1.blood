@@ -1,0 +1,540 @@
+namespace micro_router;
+
+pub const MAX_HEADER_BYTES: u64 = 65536
+pub const MAX_BODY_BYTES: u64 = 67108864
+priv const IO_CHUNK_SIZE: u64 = 16384
+
+@derive(std.Eq)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<Header>,
+    pub body: std.bytes.Bytes,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: str,
+    pub headers: Vec<Header>,
+    pub body: std.bytes.Bytes,
+}
+
+pub enum HttpError {
+    BadRequest { message: str },
+    Backend { message: str },
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn is_req_hop_by_hop(lower_name: str) -> bool {
+    lower_name == "host"
+        || lower_name == "connection"
+        || lower_name == "keep-alive"
+        || lower_name == "proxy-authenticate"
+        || lower_name == "proxy-authorization"
+        || lower_name == "te"
+        || lower_name == "trailers"
+        || lower_name == "transfer-encoding"
+        || lower_name == "upgrade"
+        || lower_name == "content-length"
+}
+
+pub fn is_resp_hop_by_hop(lower_name: str) -> bool {
+    lower_name == "transfer-encoding"
+        || lower_name == "connection"
+        || lower_name == "keep-alive"
+        || lower_name == "content-length"
+}
+
+pub fn find_header_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < n {
+        if buf.byte(i) == 13 && buf.byte(i + 1) == 10 && buf.byte(i + 2) == 13 && buf.byte(i + 3) == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_crlf(buf: std.bytes.Bytes, start: u64) -> Option<u64> {
+    let n = buf.len()
+    let i = start
+    while i + 1 < n {
+        if buf.byte(i) == 13 && buf.byte(i + 1) == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_slice_str(buf: std.bytes.Bytes, from: u64, to: u64) -> str {
+    let cap = if to > from { to - from } else { 0 }
+    let tmp = std.bytes.Bytes.with_capacity(cap)
+    let i = from
+    while i < to && i < buf.len() {
+        tmp.push_byte(buf.byte(i))
+        i += 1
+    }
+    tmp.into_str_lossy()
+}
+
+priv fn bytes_slice_copy(buf: std.bytes.Bytes, from: u64, to: u64) -> std.bytes.Bytes {
+    let cap = if to > from { to - from } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i = from
+    while i < to && i < buf.len() {
+        out.push_byte(buf.byte(i))
+        i += 1
+    }
+    out
+}
+
+pub fn parse_hex_u64(s: str) -> u64 fails { HttpError } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail HttpError.BadRequest { message: "empty hex chunk size" }
+    }
+    let acc: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 59 {
+            break
+        }
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else if b == 32 || b == 9 {
+            break
+        } else {
+            fail HttpError.BadRequest { message: "invalid hex digit in chunk size" }
+        }
+        if acc > 0x0fff_ffff_ffff_ffff {
+            fail HttpError.BadRequest { message: "chunk size overflow" }
+        }
+        acc = acc * 16 + d
+    }
+    acc
+}
+
+priv fn read_headers_from_fd(fd: std.os.Fd) -> (std.bytes.Bytes, u64) needs { std.sys.Net } fails { HttpError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if find_header_end(buf) is .Some(end_idx) {
+            return (move buf, end_idx)
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            fail HttpError.BadRequest { message: "HTTP headers too large" }
+        }
+        let n = match (try std.sys.Net.recv_upto(fd, mut buf, IO_CHUNK_SIZE)) {
+            .Ok(k) => k
+            .Err(_) => fail HttpError.Backend { message: "socket read failed while reading headers" }
+        }
+        if n == 0 {
+            fail HttpError.BadRequest { message: "EOF before end of HTTP headers" }
+        }
+    }
+}
+
+priv fn read_chunked_from_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes, start_pos: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { HttpError } {
+    let out = std.bytes.Bytes.new()
+    let pos = start_pos
+    loop {
+        let eol: u64 = 0
+        loop {
+            if find_crlf(buf, pos) is .Some(idx) {
+                eol = idx
+                break
+            }
+            let n = match (try std.sys.Net.recv_upto(fd, mut buf, IO_CHUNK_SIZE)) {
+                .Ok(k) => k
+                .Err(_) => fail HttpError.Backend { message: "socket read error in chunked size" }
+            }
+            if n == 0 {
+                fail HttpError.Backend { message: "unexpected EOF in chunked size" }
+            }
+        }
+        let size_line = bytes_slice_str(buf, pos, eol)
+        let chunk_len = parse_hex_u64(size_line)?
+        pos = eol + 2
+        if chunk_len == 0 {
+            break
+        }
+        if out.len() + chunk_len > MAX_BODY_BYTES {
+            fail HttpError.BadRequest { message: "chunked body exceeds limit" }
+        }
+        let need = pos + chunk_len + 2
+        while buf.len() < need {
+            let rem = need - buf.len()
+            let want = if rem > IO_CHUNK_SIZE { IO_CHUNK_SIZE } else { rem }
+            let n = match (try std.sys.Net.recv_upto(fd, mut buf, want)) {
+                .Ok(k) => k
+                .Err(_) => fail HttpError.Backend { message: "socket read error in chunked data" }
+            }
+            if n == 0 {
+                fail HttpError.Backend { message: "unexpected EOF in chunked data" }
+            }
+        }
+        let end = pos + chunk_len
+        let i = pos
+        while i < end {
+            out.push_byte(buf.byte(i))
+            i += 1
+        }
+        pos = end + 2
+        if pos > 65536 {
+            buf.consume(pos)
+            pos = 0
+        }
+    }
+    out
+}
+
+priv fn parse_header_lines(header_text: str) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    let lines = header_text.split("\r\n")
+    let i: u64 = 1
+    while i < lines.len() {
+        let .Some(line) = lines.get_view(i) else {
+            i += 1
+            continue
+        }
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        match (try line.find(":")) {
+            .Ok(colon) => {
+                let k = line[0..colon].trim()
+                let v = line[colon + 1..line.len()].trim()
+                headers.push(Header { name: k, value: v })
+            }
+            .Err(_) => {}
+        }
+        i += 1
+    }
+    headers
+}
+
+priv fn find_content_length_and_chunked(headers: Vec<Header>) -> (Option<u64>, bool) {
+    let cl: Option<u64> = .None
+    let chunked = false
+    for i in 0..headers.len() {
+        let .Some(h) = headers.get_view(i) else { continue }
+        let lk = ascii_lower(h.name)
+        if lk == "content-length" {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(h.value.trim())?)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if parsed is .Some(n) {
+                cl = .Some(n)
+            }
+        } else if lk == "transfer-encoding" {
+            if ascii_lower(h.value).contains("chunked") {
+                chunked = true
+            }
+        }
+    }
+    (cl, chunked)
+}
+
+pub fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { HttpError } {
+    let (buf, hdr_end) = read_headers_from_fd(fd)?
+    let header_text = bytes_slice_str(buf, 0, hdr_end)
+    let first_eol = match (try header_text.find("\r\n")) {
+        .Ok(pos) => pos
+        .Err(_) => header_text.len()
+    }
+    let req_line = header_text[0..first_eol].clone()
+    let parts = req_line.split(" ")
+    if parts.len() < 2 {
+        fail HttpError.BadRequest { message: "malformed request line" }
+    }
+    let .Some(m) = parts.get_view(0) else {
+        fail HttpError.BadRequest { message: "missing method" }
+    }
+    let .Some(p) = parts.get_view(1) else {
+        fail HttpError.BadRequest { message: "missing path" }
+    }
+    let method = m.to_owned()
+    let path = p.to_owned()
+    let headers = parse_header_lines(header_text)
+    let (cl_opt, is_chunked) = find_content_length_and_chunked(headers)
+    let body_start = hdr_end + 4
+
+    let body = if is_chunked {
+        read_chunked_from_fd(fd, mut buf, body_start)?
+    } else if cl_opt is .Some(cl) {
+        if cl > MAX_BODY_BYTES {
+            fail HttpError.BadRequest { message: "request body too large" }
+        }
+        let need = body_start + cl
+        while buf.len() < need {
+            let rem = need - buf.len()
+            let want = if rem > IO_CHUNK_SIZE { IO_CHUNK_SIZE } else { rem }
+            let n = match (try std.sys.Net.recv_upto(fd, mut buf, want)) {
+                .Ok(k) => k
+                .Err(_) => fail HttpError.Backend { message: "socket read error in request body" }
+            }
+            if n == 0 {
+                break
+            }
+        }
+        let actual_end = if need < buf.len() { need } else { buf.len() }
+        bytes_slice_copy(buf, body_start, actual_end)
+    } else {
+        std.bytes.Bytes.new()
+    }
+
+    HttpRequest {
+        method: method,
+        path: path,
+        headers: headers,
+        body: body,
+    }
+}
+
+pub fn read_http_response(fd: std.os.Fd) -> HttpResponse needs { std.sys.Net } fails { HttpError } {
+    let (buf, hdr_end) = read_headers_from_fd(fd)?
+    let header_text = bytes_slice_str(buf, 0, hdr_end)
+    let first_eol = match (try header_text.find("\r\n")) {
+        .Ok(pos) => pos
+        .Err(_) => header_text.len()
+    }
+    let status_line = header_text[0..first_eol].clone()
+    let sp1 = match (try status_line.find(" ")) {
+        .Ok(idx) => idx
+        .Err(_) => fail HttpError.Backend { message: "malformed backend status line" }
+    }
+    let rest = status_line[sp1 + 1..status_line.len()].trim()
+    let (code_str, reason) = match (try rest.find(" ")) {
+        .Ok(sp2) => (rest[0..sp2].clone(), rest[sp2 + 1..rest.len()].trim())
+        .Err(_) => (rest.clone(), "OK")
+    }
+    let status_u64 = try {
+        std.num.parse_u64(code_str)?
+    } catch {
+        std.Malformed { .. } => fail HttpError.Backend { message: "invalid backend status code" }
+        std.Overflow { .. } => fail HttpError.Backend { message: "backend status code overflow" }
+    }
+    if status_u64 > 999 {
+        fail HttpError.Backend { message: "backend status code out of range" }
+    }
+    let status = status_u64.to_u16()
+    let headers = parse_header_lines(header_text)
+    let (cl_opt, is_chunked) = find_content_length_and_chunked(headers)
+    let body_start = hdr_end + 4
+
+    let body = if is_chunked {
+        read_chunked_from_fd(fd, mut buf, body_start)?
+    } else if cl_opt is .Some(cl) {
+        if cl > MAX_BODY_BYTES {
+            fail HttpError.Backend { message: "backend response body too large" }
+        }
+        let need = body_start + cl
+        while buf.len() < need {
+            let rem = need - buf.len()
+            let want = if rem > IO_CHUNK_SIZE { IO_CHUNK_SIZE } else { rem }
+            let n = match (try std.sys.Net.recv_upto(fd, mut buf, want)) {
+                .Ok(k) => k
+                .Err(_) => fail HttpError.Backend { message: "socket read error in backend body" }
+            }
+            if n == 0 {
+                break
+            }
+        }
+        let actual_end = if need < buf.len() { need } else { buf.len() }
+        bytes_slice_copy(buf, body_start, actual_end)
+    } else {
+        loop {
+            if buf.len() - body_start >= MAX_BODY_BYTES {
+                fail HttpError.Backend { message: "backend response exceeds limit" }
+            }
+            let n = match (try std.sys.Net.recv_upto(fd, mut buf, IO_CHUNK_SIZE)) {
+                .Ok(k) => k
+                .Err(_) => break
+            }
+            if n == 0 {
+                break
+            }
+        }
+        bytes_slice_copy(buf, body_start, buf.len())
+    }
+
+    HttpResponse {
+        status: status,
+        reason: reason,
+        headers: headers,
+        body: body,
+    }
+}
+
+pub fn http_exchange(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    headers: Vec<Header>,
+    body: [u8],
+    timeout_sec: i64,
+) -> HttpResponse needs { std.sys.Net } fails { HttpError } {
+    let addr = match (try std.sys.SocketAddr.parse_ip(host, port)) {
+        .Ok(a) => a
+        .Err(_) => fail HttpError.Backend { message: "invalid backend IP: $host" }
+    }
+    let fd = match (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout_sec, nsec: 0 }))) {
+        .Ok(f) => f
+        .Err(_) => fail HttpError.Backend { message: "connect failed to $host:$port" }
+    }
+
+    let wire = std.bytes.Bytes.with_capacity(512 + body.len())
+    wire.push_str(method)
+    wire.push_str(" ")
+    wire.push_str(path)
+    wire.push_str(" HTTP/1.1\r\nHost: ")
+    wire.push_str(host)
+    wire.push_str(":")
+    wire.push_u64(port.to_u64())
+    wire.push_str("\r\nConnection: close\r\n")
+    for i in 0..headers.len() {
+        let .Some(h) = headers.get_view(i) else { continue }
+        wire.push_str(h.name)
+        wire.push_str(": ")
+        wire.push_str(h.value)
+        wire.push_str("\r\n")
+    }
+    if body.len() > 0 {
+        wire.push_str("Content-Length: ")
+        wire.push_u64(body.len())
+        wire.push_str("\r\n")
+    }
+    wire.push_str("\r\n")
+    if body.len() > 0 {
+        wire.push_bytes(body)
+    }
+
+    let send_res = try std.sys.Net.send(fd, wire.view_of())
+    if send_res.is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail HttpError.Backend { message: "send failed to $host:$port" }
+    }
+
+    let resp_res = try read_http_response(fd)
+    std.sys.Net.close_quiet(move fd)
+    match (move resp_res) {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    if status == 200 {
+        "OK"
+    } else if status == 204 {
+        "No Content"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 501 {
+        "Not Implemented"
+    } else if status == 502 {
+        "Bad Gateway"
+    } else if status == 503 {
+        "Service Unavailable"
+    } else {
+        "OK"
+    }
+}
+
+pub fn write_http_response(
+    fd: std.os.Fd,
+    status: u16,
+    reason: str,
+    headers: Vec<Header>,
+    body: [u8],
+) needs { std.sys.Net } {
+    let eff_reason = if reason.is_empty() { reason_phrase(status) } else { reason }
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" ")
+    out.push_str(eff_reason)
+    out.push_str("\r\n")
+    for i in 0..headers.len() {
+        let .Some(h) = headers.get_view(i) else { continue }
+        if is_resp_hop_by_hop(ascii_lower(h.name)) {
+            continue
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if body.len() > 0 {
+        out.push_bytes(body)
+    }
+    match (try std.sys.Net.send(fd, out.view_of())) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+pub fn write_json_response(fd: std.os.Fd, status: u16, json_body: str) needs { std.sys.Net } {
+    let hdrs: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+    write_http_response(fd, status, reason_phrase(status), hdrs, std.bytes.of_str(json_body))
+}
+
+pub fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}

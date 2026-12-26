@@ -1,0 +1,3 @@
+Workspace {
+    members: ["micro_proxy", "micro_router"]
+}

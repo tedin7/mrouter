@@ -1,0 +1,440 @@
+namespace micro_router;
+
+test "http1_chunked_and_hop_headers" {
+    assert(is_req_hop_by_hop("host"))
+    assert(is_req_hop_by_hop("transfer-encoding"))
+    assert(is_req_hop_by_hop("proxy-authorization"))
+    assert(!is_req_hop_by_hop("content-type"))
+    assert(!is_req_hop_by_hop("x-custom"))
+
+    assert(is_resp_hop_by_hop("transfer-encoding"))
+    assert(is_resp_hop_by_hop("content-length"))
+    assert(!is_resp_hop_by_hop("content-type"))
+
+    let .Ok(h1) = try parse_hex_u64("1a;ext=1") else {
+        assert(false)
+        return
+    }
+    assert(h1 == 26)
+
+    let esc = std.bytes.Bytes.new()
+    push_json_escaped_str(mut esc, "a\"b\\c\nd")
+    assert(esc.into_str_lossy() == "\"a\\\"b\\\\c\\nd\"")
+}
+
+test "sysinfo_parsers" {
+    let sc = "ActiveState=active\nSubState=running\nMainPID=4242\nMemoryCurrent=104857600\n"
+    let (act, sub, pid, mem) = parse_systemctl_output(sc)
+    assert(act == "active")
+    assert(sub == "running")
+    assert(pid == 4242)
+    assert(mem is .Some(m) && m == 104857600)
+    assert(bytes_to_mb_tenths(104857600) == 1000)
+
+    let proc_status = "Name:\tllama-server\nVmRSS:\t  524288 kB\nThreads:\t16\n"
+    assert(parse_proc_status_rss_tenths(proc_status) == 5120)
+
+    let meminfo = "MemTotal:       32870400 kB\nMemFree:         1000000 kB\nMemAvailable:   10485760 kB\n"
+    let (mt, ma) = parse_meminfo_tenths(meminfo)
+    assert(mt == 321000)
+    assert(ma == 102400)
+
+    assert(parse_loadavg_1m_hundredths("0.45 0.30 0.25 1/500 12345\n") == 45)
+    assert(parse_loadavg_1m_hundredths("12.346 1.00 0.50\n") == 1235)
+
+    let out = std.bytes.Bytes.new()
+    push_tenths(mut out, 1234)
+    assert(out.into_str_lossy() == "123.4")
+
+    let out2 = std.bytes.Bytes.new()
+    push_hundredths(mut out2, 45)
+    assert(out2.into_str_lossy() == "0.45")
+
+    let out3 = std.bytes.Bytes.new()
+    push_hundredths(mut out3, 120)
+    assert(out3.into_str_lossy() == "1.2")
+}
+
+test "router_cli_env_and_lora_payload" {
+    let env_ov = EnvOverrides {
+        bind_hosts: .Some("127.0.0.1"),
+        port_offset: .Some("5000"),
+        backend_4b: .Some("127.0.0.1:23230"),
+        backend_2b: .Some("127.0.0.1:23231"),
+        workers: .Some("32"),
+    }
+    let args: Vec<str> = [
+        "--port-offset", "10000",
+        "--backend-4b", "127.0.0.1:28230",
+        "--workers", "16",
+        "--quiet",
+    ]
+    let .Ok(cfg) = try parse_args(args, env_ov) else {
+        assert(false)
+        return
+    }
+    assert(cfg.bind_hosts.len() == 1)
+    assert(cfg.routes.len() == 4)
+    assert(cfg.workers == 16)
+    assert(cfg.quiet)
+    assert(cfg.routes.get_view(0) is .Some(r0) && r0.port == 28225 && r0.backend_port == 28230 && r0.shared_4b && r0.lora_id is .Some(l0) && l0 == 0)
+    assert(cfg.routes.get_view(1) is .Some(r1) && r1.port == 28226 && r1.backend_port == 23231 && !r1.shared_4b && r1.lora_id is .None)
+    assert(cfg.routes.get_view(2) is .Some(r2) && r2.port == 28227 && r2.lora_id is .Some(l1) && l1 == 1)
+    assert(cfg.routes.get_view(3) is .Some(r3) && r3.port == 28228 && r3.lora_id is .Some(l2) && l2 == 2)
+
+    assert(build_lora_adapters_payload(1) == "[{\"id\": 0, \"scale\": 0.0}, {\"id\": 1, \"scale\": 1.0}, {\"id\": 2, \"scale\": 0.0}]")
+    assert(build_error_json("boom", "micro-judge") == "{\"error\": \"boom\", \"service\": \"micro-judge\", \"host\": \"node-1\"}")
+}
+
+priv fn serve_mock_backend(
+    listener: std.os.Fd,
+    tag: str,
+    lora_switches: std.sync.Atomic<u64>,
+    in_flight: std.sync.Atomic<u64>,
+    max_concurrent: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    while !stop.load(.Acquire) {
+        let cfd = match (try std.sys.Net.accept(listener)) {
+            .Ok(f) => f
+            .Err(_) => {
+                match (try std.tasks.sleep(std.time.millis(5))) {
+        .Ok(()) => {}
+        .Err(_) => break
+    }
+                continue
+            }
+        }
+        let req_opt: Option<HttpRequest> = match (try read_http_request(cfd)) {
+            .Ok(r) => .Some(r)
+            .Err(_) => .None
+        }
+        if req_opt is .Some(req) {
+            if req.path == "/health" {
+                write_json_response(cfd, 200, "{\"status\":\"ok\"}")
+            } else if req.path == "/lora-adapters" {
+                let _ = lora_switches.fetch_add(1, .AcqRel)
+                write_json_response(cfd, 200, "{\"ok\":true}")
+            } else if req.path == "/chunked" {
+                let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nping\r\n4\r\npong\r\n0\r\n\r\n"
+                match (try std.sys.Net.send(cfd, std.bytes.of_str(raw))) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+            } else if req.method == "OPTIONS" {
+                let hdrs: Vec<Header> = [Header { name: "Allow", value: "GET, POST, OPTIONS" }]
+                write_http_response(cfd, 204, "No Content", hdrs, std.bytes.of_str(""))
+            } else {
+                let cur = in_flight.fetch_add(1, .AcqRel) + 1
+                let prev_max = max_concurrent.load(.Acquire)
+                if cur > prev_max {
+                    max_concurrent.store(cur, .Release)
+                }
+                if req.path == "/slow" {
+                    match (try std.tasks.sleep(std.time.millis(15))) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+                }
+                let body_s = req.body.into_str_lossy()
+                let reply = "{\"backend\":\"$tag\",\"method\":\"${req.method}\",\"path\":\"${req.path}\",\"body_len\":${body_s.len()}}"
+                write_json_response(cfd, 200, reply)
+                let _ = in_flight.fetch_sub(1, .AcqRel)
+            }
+        }
+        std.sys.Net.close_quiet(move cfd)
+    }
+}
+
+priv fn run_router_e2e_checks(
+    base_port: u16,
+    lora_switches: std.sync.Atomic<u64>,
+    max_concurrent: std.sync.Atomic<u64>,
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let empty_hdrs: Vec<Header> = []
+    let empty_body = std.bytes.Bytes.new()
+
+    // 1. /router-meta on judge (port base_port + 0)
+    let r_meta = match (try http_exchange("127.0.0.1", base_port, "GET", "/router-meta", empty_hdrs, empty_body.view_of(), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("meta failed"); return false }
+    }
+    let meta_s = r_meta.body.into_str_lossy()
+    if r_meta.status != 200 || !meta_s.contains("\"name\": \"micro-judge\"") || !meta_s.contains("\"active_4b_lora_id\": null") {
+        dbg("meta mismatch")
+        return false
+    }
+
+    // 2. /router-status alias on seguiti (port base_port + 1)
+    let r_stat = match (try http_exchange("127.0.0.1", base_port + 1, "GET", "/router-status", empty_hdrs, empty_body.view_of(), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("router-status failed"); return false }
+    }
+    let stat_s = r_stat.body.into_str_lossy()
+    if r_stat.status != 200 || !stat_s.contains("\"name\": \"micro-repair\"") || !stat_s.contains("\"lora_id\": null") {
+        dbg("router-status mismatch")
+        return false
+    }
+
+    // 3. POST judge -> triggers 1st LoRA switch to id 0
+    let post_hdrs: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+    let payload = "{\"prompt\":\"hi\"}"
+    let r_p1 = match (try http_exchange("127.0.0.1", base_port, "POST", "/v1/chat/completions", post_hdrs, std.bytes.of_str(payload), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("post 1 failed"); return false }
+    }
+    if r_p1.status != 200 || !r_p1.body.into_str_lossy().contains("\"backend\":\"4b\"") {
+        dbg("post 1 mismatch")
+        return false
+    }
+    if lora_switches.load(.Acquire) != 1 {
+        dbg("expected 1 lora switch")
+        return false
+    }
+
+    // 4. Second POST judge -> NO extra LoRA switch (lazy!)
+    let r_p2 = match (try http_exchange("127.0.0.1", base_port, "POST", "/v1/chat/completions", post_hdrs, std.bytes.of_str(payload), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("post 2 failed"); return false }
+    }
+    if r_p2.status != 200 || lora_switches.load(.Acquire) != 1 {
+        dbg("expected still 1 lora switch")
+        return false
+    }
+
+    // 5. POST email (port base_port + 2) -> switches LoRA to id 1
+    let r_p3 = match (try http_exchange("127.0.0.1", base_port + 2, "POST", "/v1/chat/completions", post_hdrs, std.bytes.of_str(payload), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("post 3 failed"); return false }
+    }
+    if r_p3.status != 200 || lora_switches.load(.Acquire) != 2 {
+        dbg("expected 2 lora switches")
+        return false
+    }
+
+    // 6. Verify /router-meta now reports active_4b_lora_id == 1
+    let r_meta2 = match (try http_exchange("127.0.0.1", base_port + 2, "GET", "/router-meta", empty_hdrs, empty_body.view_of(), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("meta2 failed"); return false }
+    }
+    if r_meta2.status != 200 || !r_meta2.body.into_str_lossy().contains("\"active_4b_lora_id\": 1") {
+        dbg("active_4b_lora_id mismatch")
+        return false
+    }
+
+    // 7. POST seguiti (2B) -> hits 2B backend, does NOT increment 4B lora_switches
+    let r_2b = match (try http_exchange("127.0.0.1", base_port + 1, "POST", "/v1/chat/completions", post_hdrs, std.bytes.of_str(payload), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("2b post failed"); return false }
+    }
+    if r_2b.status != 200 || !r_2b.body.into_str_lossy().contains("\"backend\":\"2b\"") || lora_switches.load(.Acquire) != 2 {
+        dbg("2b mismatch")
+        return false
+    }
+
+    // 8. Concurrent 4B POST serialization via LOCK_4B (4 concurrent POSTs across judge/email/decision)
+    let conc_ok = std.sync.Atomic.new<u64>(0)
+    scope {
+        std.tasks.parallel_for(4) { i =>
+            let target_port: u16 = if i % 2 == 0 { base_port } else { base_port + 3 }
+            let hdrs: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+            match (try http_exchange("127.0.0.1", target_port, "POST", "/slow", hdrs, std.bytes.of_str("{\"k\":1}"), 5)) {
+                .Ok(r) => {
+                    if r.status == 200 {
+                        let _ = conc_ok.fetch_add(1, .AcqRel)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if conc_ok.load(.Acquire) != 4 || max_concurrent.load(.Acquire) != 1 {
+        dbg("lock_4b serialization failed")
+        return false
+    }
+
+    // 9. OPTIONS + chunked response re-framing
+    let r_opt = match (try http_exchange("127.0.0.1", base_port + 3, "OPTIONS", "/v1/chat/completions", empty_hdrs, empty_body.view_of(), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("options failed"); return false }
+    }
+    if r_opt.status != 204 {
+        dbg("options status mismatch")
+        return false
+    }
+
+    let r_chk = match (try http_exchange("127.0.0.1", base_port, "GET", "/chunked", empty_hdrs, empty_body.view_of(), 5)) {
+        .Ok(r) => r
+        .Err(_) => { dbg("chunked failed"); return false }
+    }
+    if r_chk.status != 200 || r_chk.body.into_str_lossy() != "pingpong" {
+        dbg("chunked body mismatch")
+        return false
+    }
+
+    true
+}
+
+priv fn run_router_e2e() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, CliError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }
+    let any_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?
+    let l4b = std.sys.Net.listen(any_addr, opts)?
+    match (try std.sys.Net.set_nonblocking(l4b, true)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    let p4b = match (try std.sys.Net.local_port(l4b)) {
+        .Ok(p) => p
+        .Err(e) => { std.sys.Net.close_quiet(move l4b); fail e }
+    }
+
+    let l2b = match (try std.sys.Net.listen(any_addr, opts)) {
+        .Ok(f) => f
+        .Err(e) => { std.sys.Net.close_quiet(move l4b); fail e }
+    }
+    match (try std.sys.Net.set_nonblocking(l2b, true)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    let p2b = match (try std.sys.Net.local_port(l2b)) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move l2b)
+            std.sys.Net.close_quiet(move l4b)
+            fail e
+        }
+    }
+
+    let offset: i64 = 19000
+    let base_port: u16 = 37225
+    let routes = match (try build_routes(offset, "127.0.0.1", p4b, "127.0.0.1", p2b)) {
+        .Ok(rs) => rs
+        .Err(e) => {
+            std.sys.Net.close_quiet(move l2b)
+            std.sys.Net.close_quiet(move l4b)
+            fail e
+        }
+    }
+    let cfg = RouterConfig {
+        bind_hosts: ["127.0.0.1"],
+        routes: routes,
+        workers: 8,
+        quiet: true,
+    }
+
+    let stop = std.sync.Atomic.new(false)
+    let lora_switches = std.sync.Atomic.new<u64>(0)
+    let in_flight_4b = std.sync.Atomic.new<u64>(0)
+    let max_conc_4b = std.sync.Atomic.new<u64>(0)
+    let in_flight_2b = std.sync.Atomic.new<u64>(0)
+    let max_conc_2b = std.sync.Atomic.new<u64>(0)
+    let passed = false
+
+    scope {
+        let t4b = fork { serve_mock_backend(l4b, "4b", lora_switches, in_flight_4b, max_conc_4b, stop) }
+        let t2b = fork { serve_mock_backend(l2b, "2b", lora_switches, in_flight_2b, max_conc_2b, stop) }
+        let trt = fork {
+            try {
+                run_router(cfg, false, stop)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                std.Malformed { .. } => false
+            }
+        }
+
+        match (try std.tasks.sleep(std.time.millis(60))) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+        passed = run_router_e2e_checks(base_port, lora_switches, max_conc_4b)
+
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move t4b)
+        std.tasks.Task.join_ok(move t2b)
+        let r_ok = std.tasks.Task.join_ok(move trt)
+        if !r_ok { passed = false }
+    }
+
+    std.sys.Net.close_quiet(move l2b)
+    std.sys.Net.close_quiet(move l4b)
+    passed
+}
+
+priv fn run_router_502_503_check() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, CliError } {
+    // Allocate and immediately close a port so backend is guaranteed closed (connection refused)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 }
+    let any_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?
+    let dead_l = std.sys.Net.listen(any_addr, opts)?
+    let dead_port = match (try std.sys.Net.local_port(dead_l)) {
+        .Ok(p) => { std.sys.Net.close_quiet(move dead_l); p }
+        .Err(e) => { std.sys.Net.close_quiet(move dead_l); fail e }
+    }
+
+    let routes = build_routes(19100, "127.0.0.1", dead_port, "127.0.0.1", dead_port)?
+    let cfg = RouterConfig {
+        bind_hosts: ["127.0.0.1"],
+        routes: routes,
+        workers: 4,
+        quiet: true,
+    }
+    let stop = std.sync.Atomic.new(false)
+    let passed = false
+    scope {
+        let trt = fork {
+            try {
+                run_router(cfg, false, stop)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                std.Malformed { .. } => false
+            }
+        }
+        match (try std.tasks.sleep(std.time.millis(60))) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+
+        let empty_hdrs: Vec<Header> = []
+        let empty_body = std.bytes.Bytes.new()
+        let ok_503 = match (try http_exchange("127.0.0.1", 37325, "GET", "/router-meta", empty_hdrs, empty_body.view_of(), 5)) {
+            .Ok(r) => r.status == 503 && r.body.into_str_lossy().contains("\"ok\": false")
+            .Err(_) => false
+        }
+        let ok_502 = match (try http_exchange("127.0.0.1", 37325, "GET", "/health", empty_hdrs, empty_body.view_of(), 5)) {
+            .Ok(r) => { let bs = r.body.into_str_lossy(); r.status == 502 && bs.contains("\"service\": \"micro-judge\"") && bs.contains("\"host\": \"node-1\"") }
+            .Err(_) => false
+        }
+        passed = ok_503 && ok_502
+        stop.store(true, .Release)
+        let r_ok = std.tasks.Task.join_ok(move trt)
+        if !r_ok { passed = false }
+    }
+    passed
+}
+
+test "router_end_to_end_lora_and_meta" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = try {
+            run_router_e2e()?
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+            CliError.BadArg { .. } => false
+        }
+        assert(ok)
+    }
+}
+
+test "router_backend_down_returns_502_and_503" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = try {
+            run_router_502_503_check()?
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+            CliError.BadArg { .. } => false
+        }
+        assert(ok)
+    }
+}
