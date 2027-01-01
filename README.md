@@ -1,3 +1,18 @@
+<p align="center">
+  <a href="https://tedin7.github.io/mrouter/">
+    <img src="site/headline.png" alt="mrouter" width="838">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://tedin7.github.io/mrouter/"><strong>Website</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="skills/mrouter/SKILL.md">Agent Skill</a> ·
+  <a href="JOIN.md">Join</a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
 # mrouter
 
 Lightweight multi-port LoRA-switching HTTP/1.1 LLM router (`micro_router`) and non-blocking epoll TCP port forwarder (`micro_proxy`), written in [Blood](https://github.com/anomalyco/blood).
@@ -29,3 +44,19 @@ blood build --release
 ## License
 
 MIT
+
+---
+
+## Agent Skill
+
+Give your coding agent exact knowledge of `mrouter`:
+
+```sh
+npx skills add tedin7/mrouter
+```
+
+## Help build it
+
+Pick an open issue at [https://github.com/tedin7/mrouter/issues](https://github.com/tedin7/mrouter/issues) or read [JOIN.md](JOIN.md), then send your agent:
+
+> Clone `https://github.com/tedin7/mrouter`, install the skill (`npx skills add tedin7/mrouter`), read `AGENTS.md`, pick an open `good first issue`, implement the smallest tested fix (`blood test && blood build --release`), and open a PR summary.

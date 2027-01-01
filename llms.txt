@@ -1,0 +1,29 @@
+# mrouter
+
+> Lightweight multi-port LoRA-switching HTTP/1.1 LLM router (`micro_router`) and non-blocking epoll TCP port forwarder (`micro_proxy`) written in Blood.
+
+- Homepage: https://tedin7.github.io/mrouter/
+- Repository: https://github.com/tedin7/mrouter
+- Latest tag: v0.1.0
+- License: MIT.
+
+## Install
+
+```sh
+git clone https://github.com/tedin7/mrouter.git && cd mrouter && blood build --release
+```
+
+## Verify
+
+```sh
+blood test && blood build --release
+```
+
+## Key Docs
+
+- [README](https://github.com/tedin7/mrouter/blob/main/README.md)
+- [Agent Skill](https://github.com/tedin7/mrouter/blob/main/skills/mrouter/SKILL.md)
+- [Contributing](https://github.com/tedin7/mrouter/blob/main/CONTRIBUTING.md)
+- [Join](https://github.com/tedin7/mrouter/blob/main/JOIN.md)
+- [Roadmap](https://github.com/tedin7/mrouter/blob/main/docs/ROADMAP.md)
+- [Security](https://github.com/tedin7/mrouter/blob/main/SECURITY.md)
