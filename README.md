@@ -17,6 +17,15 @@
 
 Lightweight multi-port LoRA-switching HTTP/1.1 LLM router (`micro_router`) and non-blocking epoll TCP port forwarder (`micro_proxy`), written in [Blood](https://github.com/anomalyco/blood).
 
+<p align="center">
+  <a href="https://tedin7.github.io/mrouter/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="mrouter live demo preview">
+    </picture>
+  </a>
+</p>
+
 This is an independent project, written with AI assistance.
 
 ## Components
